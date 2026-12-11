@@ -1,0 +1,19 @@
+{
+  "name": "agy-ticket-flow",
+  "version": "0.1.0",
+  "description": "Antigravity native plugin port of pi-ticket-flow: modular ticket-driven multi-agent engineering workflow with zero-dependency MCP engine, hooks guardrails, and Python run_workflow presets.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:workflows": "node ./scripts/build-workflows.mjs",
+    "check:workflows": "node ./scripts/build-workflows.mjs --check",
+    "validate:schemas": "node ./scripts/validate-plan.mjs --self-test",
+    "test:node": "node --test tests/*.test.mjs",
+    "test:py": "PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -p 'test_*.py' -v",
+    "test": "npm run check:workflows && npm run test:node && npm run test:py",
+    "validate:plugin": "agy plugin validate --strict ."
+  }
+}

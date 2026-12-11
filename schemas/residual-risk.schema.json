@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agy-ticket-flow.local/schemas/residual-risk.schema.json",
+  "title": "ResidualRiskDecisionMemo",
+  "description": "Structured human decision memo emitted when bounded fix rounds or budgets are exhausted.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ticketId",
+    "missionId",
+    "stopReason",
+    "roundsExecuted",
+    "unresolvedFindings",
+    "verifiedCriteria",
+    "humanOptions"
+  ],
+  "properties": {
+    "ticketId": { "type": "string", "minLength": 1 },
+    "missionId": { "type": "string" },
+    "stopReason": {
+      "type": "string",
+      "enum": [
+        "max_fix_rounds",
+        "usage_budget",
+        "timeout",
+        "unresolved_dispute",
+        "gate_failed"
+      ]
+    },
+    "roundsExecuted": { "type": "integer", "minimum": 0 },
+    "unresolvedFindings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "source", "severity", "title", "location", "blastRadius", "reasonUnresolved"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "source": { "type": "string", "enum": ["reviewer", "redteam"] },
+          "severity": { "type": "string", "enum": ["P0", "P1", "P2"] },
+          "title": { "type": "string", "minLength": 1 },
+          "location": { "type": "string", "minLength": 1 },
+          "blastRadius": { "type": "string", "minLength": 1 },
+          "reasonUnresolved": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "verifiedCriteria": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["criterion", "status", "evidence"],
+        "properties": {
+          "criterion": { "type": "string", "minLength": 1 },
+          "status": { "type": "string", "enum": ["verified", "partial", "unverified"] },
+          "evidence": { "type": "string" }
+        }
+      }
+    },
+    "humanOptions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["option", "summary", "tradeoff"],
+        "properties": {
+          "option": { "type": "string", "minLength": 1 },
+          "summary": { "type": "string", "minLength": 1 },
+          "tradeoff": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

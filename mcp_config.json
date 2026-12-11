@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "tf-ro": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/mcp/server-ro.mjs"],
+      "cwd": "${PLUGIN_ROOT}"
+    },
+    "tf-ctl": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/mcp/server-ctl.mjs"],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}

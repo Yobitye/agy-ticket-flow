@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "preset": "standard",
+  "hitl": "semi-auto",
+  "skillDirs": [
+    "./.agents/skills"
+  ],
+  "skillPolicy": {
+    "maxDynamicSkillsPerAgent": 4,
+    "enforceMandatoryRead": true
+  },
+  "modelTiers": {
+    "fast-tier": "flash",
+    "strong-tier": "inherit",
+    "review-tier": "pro",
+    "adversarial-tier": "pro"
+  },
+  "slots": {
+    "scout": {
+      "agent": "ticket-flow-scout",
+      "model": "fast-tier"
+    },
+    "planner": {
+      "agent": "ticket-flow-planner",
+      "model": "strong-tier"
+    },
+    "worker": {
+      "agent": "ticket-flow-worker",
+      "model": "strong-tier"
+    },
+    "integrator": {
+      "agent": "ticket-flow-integrator",
+      "model": "strong-tier"
+    },
+    "reviewer": {
+      "agent": "ticket-flow-reviewer",
+      "model": "review-tier"
+    },
+    "redteam": {
+      "agent": "ticket-flow-redteam",
+      "model": "adversarial-tier"
+    }
+  },
+  "gates": {
+    "preReviewCommands": [],
+    "gateTimeoutMs": 180000,
+    "maxFixRounds": 2,
+    "enablePlanRedteamFor": [
+      "L"
+    ],
+    "redteamMode": "static"
+  }
+}

@@ -1,0 +1,14 @@
+node_modules/
+__pycache__/
+*.pyc
+*.py[od]
+.DS_Store
+*.tmp
+*.tmp.*
+*.bak
+*.swp
+*.log
+.env.local
+.scratch/
+scratch/
+artifacts/

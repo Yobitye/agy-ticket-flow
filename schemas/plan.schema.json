@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agy-ticket-flow.local/schemas/plan.schema.json",
+  "title": "ExecutionPlan",
+  "description": "Executable DAG plan contract produced in Stage 1 (Plan & Contract).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ticketId",
+    "sizing",
+    "needPlanRedteam",
+    "sharedContractFiles",
+    "tasks",
+    "reviewPlan"
+  ],
+  "properties": {
+    "ticketId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sizing": {
+      "type": "string",
+      "enum": ["S", "M", "L"]
+    },
+    "needPlanRedteam": {
+      "type": "boolean"
+    },
+    "sharedContractFiles": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key",
+          "title",
+          "agentSlot",
+          "dependsOn",
+          "worktree",
+          "writeBoundaries",
+          "readHints",
+          "skills",
+          "verifyCommands",
+          "expectedOutput"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "agentSlot": {
+            "type": "string",
+            "enum": ["scout", "planner", "worker", "integrator", "reviewer", "redteam"]
+          },
+          "dependsOn": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "worktree": {
+            "type": "boolean"
+          },
+          "writeBoundaries": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "readHints": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "skills": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mandatory", "optional"],
+            "properties": {
+              "mandatory": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "optional": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          },
+          "verifyCommands": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "expectedOutput": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "reviewPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reviewerSkills", "redteamSkills"],
+      "properties": {
+        "reviewerSkills": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "redteamSkills": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

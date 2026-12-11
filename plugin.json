@@ -1,0 +1,13 @@
+{
+  "name": "ticket-flow",
+  "displayName": "Ticket Flow",
+  "version": "0.1.0",
+  "description": "Modular, ticket-driven multi-agent engineering workflow plugin for Antigravity with zero-token skill routing, isolated parallel execution, evidence-gated code review, adversarial red-teaming, and runtime safety hooks.",
+  "logo": "assets/logo.svg",
+  "author": "pi-ticket-flow",
+  "suggestedPrompts": [
+    "/ticket-flow ./tickets/T-104.md",
+    "/ticket-plan Add idempotency key support to POST /orders with unit tests",
+    "/ticket-redteam Review current uncommitted changes for race conditions and auth bypasses"
+  ]
+}

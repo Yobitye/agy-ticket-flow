@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agy-ticket-flow.local/schemas/finding.schema.json",
+  "title": "ReviewFindingReport",
+  "description": "Evidence-backed review or red-team finding report produced in Stage 3b / Stage 1.5.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["source", "verdict", "findings"],
+  "properties": {
+    "source": {
+      "type": "string",
+      "enum": ["reviewer", "redteam"]
+    },
+    "verdict": {
+      "type": "string",
+      "enum": ["BLOCK", "OK", "OK_WITH_NOTES"]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "severity",
+          "category",
+          "title",
+          "location",
+          "evidence",
+          "attackPathOrRepro",
+          "blastRadius",
+          "minimalFix",
+          "verification"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "severity": { "type": "string", "enum": ["P0", "P1", "P2"] },
+          "category": {
+            "type": "string",
+            "enum": [
+              "concurrency",
+              "security",
+              "correctness",
+              "compatibility",
+              "maintainability",
+              "testing",
+              "architecture"
+            ]
+          },
+          "title": { "type": "string", "minLength": 1 },
+          "location": { "type": "string", "minLength": 1 },
+          "evidence": { "type": "string", "minLength": 1 },
+          "attackPathOrRepro": { "type": "string", "minLength": 1 },
+          "blastRadius": { "type": "string", "minLength": 1 },
+          "minimalFix": { "type": "string", "minLength": 1 },
+          "verification": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}
