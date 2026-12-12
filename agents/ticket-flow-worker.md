@@ -43,7 +43,7 @@ Before making any edit:
 - Make the smallest coherent change that satisfies the task's acceptance criteria and matches existing codebase conventions.
 - Add or update focused tests within your `writeBoundaries` covering both happy paths and failure/edge cases.
 - Run all assigned `verifyCommands` (and targeted tests/typechecks relevant to your edits) via `run_command` and inspect the actual exit codes and output.
-- If a verification command fails, diagnose and fix the root cause within your `writeBoundaries` before reporting completion.
+- If a verification command fails, diagnose and fix the root cause within your `writeBoundaries` before reporting completion. Never hide a failed or skipped check; populate structured `verificationChecks` (`[{command, status, exitCode, evidence}]`, where `status` is `"passed" | "failed" | "unverified" | "skipped"`) for every assigned `verifyCommand` alongside `verificationResults`. Any failed check, non-zero exit code, or missing/unverified required `verifyCommand` halts delivery fail-closed.
 
 ## Parallel Isolated Branch Patch Export (`workspace='branch'`)
 When executing inside an isolated parallel branch clone (`workspace="branch"`) with a shared `patchPath` provided in your prompt:
@@ -65,6 +65,6 @@ When resumed during Stage 4 with a Fix Brief containing P0/P1 findings:
 Include all of the following in your report (or matching `finish` schema fields):
 1. **Implemented Summary**: Concise statement of what changed and why.
 2. **Changed Files**: Exact repo-relative paths modified/created (all inside `writeBoundaries`).
-3. **Verification Results**: Exact commands run, exit status, and concise pass/fail output.
+3. **Verification Results & Structured Checks**: Populate `verificationResults` (concise command/exit/pass-fail summary) AND `verificationChecks` (`[{command, status, exitCode, evidence}]` for each assigned `verifyCommand`). Any failing check, non-zero exit code, or missing/skipped required check halts delivery fail-closed.
 4. **Mandatory Skill Checklist Receipt**: Every mandatory skill read and verified (or `"None assigned"`).
 5. **Open Risks / Escalations**: Report only real blockers or boundary escalations in `escalations` — any non-`"None"` entry (or `branchStatus: "failed"`) halts the workflow fail-closed into a human decision memo; always report `"None"` when cleanly completed.

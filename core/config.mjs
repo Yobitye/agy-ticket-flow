@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 export const VALID_PRESETS = new Set(["fast", "standard", "strict"]);
 export const VALID_HITL_MODES = new Set(["strict", "semi-auto", "auto"]);
+export const VALID_HITL_APPROVAL_MODES = new Set(["cli-token", "force_ask"]);
 export const VALID_REDTEAM_MODES = new Set(["static", "static-plus-repro"]);
 export const VALID_THINKING_LEVELS = new Set([
   "off",
@@ -30,7 +31,29 @@ export const HITL_RANK = Object.freeze({
   "semi-auto": 1,
   strict: 2,
 });
+export const PRESET_MIN_HITL = Object.freeze({
+  strict: "strict",
+});
 export const MAX_ALLOWED_FIX_ROUNDS = 10;
+
+export function getPresetMinHitl(preset) {
+  return typeof preset === "string" && Object.prototype.hasOwnProperty.call(PRESET_MIN_HITL, preset)
+    ? PRESET_MIN_HITL[preset]
+    : null;
+}
+
+function maxHitlLevel(a, b) {
+  const rankA =
+    typeof a === "string" && Object.prototype.hasOwnProperty.call(HITL_RANK, a)
+      ? HITL_RANK[a]
+      : -1;
+  const rankB =
+    typeof b === "string" && Object.prototype.hasOwnProperty.call(HITL_RANK, b)
+      ? HITL_RANK[b]
+      : -1;
+  if (rankA < 0 && rankB < 0) return "strict";
+  return rankA >= rankB ? a : b;
+}
 
 const REQUIRED_SLOT_SET = new Set(REQUIRED_SLOTS);
 const WRITER_SLOTS = new Set(["worker", "integrator"]);
@@ -148,10 +171,10 @@ export function getTicketFlowStateRoot(options = {}) {
   if (envStateDir) {
     return path.resolve(expandHomePath(envStateDir));
   }
-  const envPluginData = process.env.PLUGIN_DATA?.trim();
-  if (envPluginData) {
-    return path.resolve(expandHomePath(envPluginData));
-  }
+  // Intentionally do NOT prefer PLUGIN_DATA: Antigravity injects PLUGIN_DATA only into
+  // plugin hooks and plugin MCP servers, not into operator shells or run_workflow Python
+  // processes. Converging on `<AGY_CONFIG_DIR>/ticket-flow-state` keeps all 4 processes
+  // on a single canonical guard & mission store.
   return path.join(getAntigravityConfigDir(), "ticket-flow-state");
 }
 
@@ -238,20 +261,44 @@ function stripUntrustedProjectPaths(config, cwdResolved, userBaseDir) {
   }
 }
 
-function applyCliOverrides(merged, cliOverrides, trusted, cwdResolved, warnings, configFloorHitl) {
+function applyCliOverrides(
+  merged,
+  cliOverrides,
+  trusted,
+  cwdResolved,
+  warnings,
+  configFloorHitl,
+  defaultPreset,
+) {
   if (!cliOverrides) return false;
   let applied = false;
   if (cliOverrides.preset !== undefined) {
+    if (typeof cliOverrides.preset !== "string" || !VALID_PRESETS.has(cliOverrides.preset)) {
+      throw new Error(
+        `Invalid preset override '${String(cliOverrides.preset)}'; expected one of fast, standard, strict (fail-closed).`,
+      );
+    }
     merged.preset = cliOverrides.preset;
     applied = true;
   }
+  const effectivePreset = VALID_PRESETS.has(merged.preset) ? merged.preset : defaultPreset;
+  const presetMinHitl = getPresetMinHitl(effectivePreset);
+  const effectiveFloorHitl = presetMinHitl
+    ? maxHitlLevel(configFloorHitl, presetMinHitl)
+    : configFloorHitl;
+
   if (cliOverrides.hitl !== undefined) {
     if (typeof cliOverrides.hitl !== "string" || !VALID_HITL_MODES.has(cliOverrides.hitl)) {
       throw new Error(
         `Invalid HITL override '${String(cliOverrides.hitl)}'; expected one of strict, semi-auto, auto (fail-closed).`,
       );
     }
-    if (HITL_RANK[cliOverrides.hitl] < HITL_RANK[configFloorHitl]) {
+    if (HITL_RANK[cliOverrides.hitl] < HITL_RANK[effectiveFloorHitl]) {
+      if (presetMinHitl && HITL_RANK[presetMinHitl] > HITL_RANK[configFloorHitl]) {
+        throw new Error(
+          `Requested HITL override '${cliOverrides.hitl}' cannot weaken preset '${effectivePreset}' immutable HITL floor '${presetMinHitl}' (fail-closed).`,
+        );
+      }
       throw new Error(
         `Requested HITL override '${cliOverrides.hitl}' cannot weaken configured HITL floor '${configFloorHitl}' (fail-closed).`,
       );
@@ -378,6 +425,20 @@ function validateNumericPolicies(merged, defaultConfig, warnings) {
     warnings.push(`Invalid hitl mode '${String(merged.hitl)}'; falling back to '${defaultConfig.hitl}'.`);
     merged.hitl = defaultConfig.hitl;
   }
+  const defaultApprovalMode = VALID_HITL_APPROVAL_MODES.has(defaultConfig.hitlApprovalMode)
+    ? defaultConfig.hitlApprovalMode
+    : "cli-token";
+  if (merged.hitlApprovalMode === undefined) {
+    merged.hitlApprovalMode = defaultApprovalMode;
+  } else if (
+    typeof merged.hitlApprovalMode !== "string" ||
+    !VALID_HITL_APPROVAL_MODES.has(merged.hitlApprovalMode)
+  ) {
+    warnings.push(
+      `Invalid hitlApprovalMode '${String(merged.hitlApprovalMode)}'; falling back to 'cli-token' (fail-closed).`,
+    );
+    merged.hitlApprovalMode = "cli-token";
+  }
   if (
     !Number.isInteger(merged.skillPolicy.maxDynamicSkillsPerAgent) ||
     merged.skillPolicy.maxDynamicSkillsPerAgent < 1
@@ -445,6 +506,31 @@ function validateNumericPolicies(merged, defaultConfig, warnings) {
         `budgets.usageTokensSoft (${merged.budgets.usageTokensSoft}) exceeds budgets.usageTokensHard (${merged.budgets.usageTokensHard}).`,
       );
     }
+  }
+}
+
+function enforceEffectiveHitlPolicies(merged, warnings, context = {}) {
+  const presetMinHitl = getPresetMinHitl(merged.preset);
+  if (presetMinHitl && HITL_RANK[merged.hitl] < HITL_RANK[presetMinHitl]) {
+    if (context.fileExplicitHitl && !context.cliOverrodePreset) {
+      warnings.push(
+        `Preset '${merged.preset}' enforces immutable HITL floor '${presetMinHitl}'; elevating configured hitl '${merged.hitl}' to '${presetMinHitl}' (fail-closed).`,
+      );
+    }
+    merged.hitl = presetMinHitl;
+  }
+  if (merged.hitl === "strict" || merged.preset === "strict") {
+    if (
+      merged.hitlApprovalMode !== "cli-token" &&
+      context.fileExplicitApprovalMode === "force_ask" &&
+      !context.cliOverrodePreset &&
+      !context.cliOverrodeHitl
+    ) {
+      warnings.push(
+        "Effective strict HITL/preset requires hitlApprovalMode 'cli-token'; overriding configured 'force_ask' (fail-closed).",
+      );
+    }
+    merged.hitlApprovalMode = "cli-token";
   }
 }
 
@@ -614,6 +700,11 @@ export function resolveFlowConfig(cwd, trusted = false, cliOverrides, options = 
     typeof userConfigRaw?.hitl === "string" && VALID_HITL_MODES.has(userConfigRaw.hitl)
       ? userConfigRaw.hitl
       : null;
+  const userExplicitApprovalMode =
+    typeof userConfigRaw?.hitlApprovalMode === "string" &&
+    VALID_HITL_APPROVAL_MODES.has(userConfigRaw.hitlApprovalMode)
+      ? userConfigRaw.hitlApprovalMode
+      : null;
 
   let merged = structuredClone(defaultConfig);
   if (userConfigRaw) merged = deepMergeConfig(merged, userConfigRaw);
@@ -633,6 +724,12 @@ export function resolveFlowConfig(cwd, trusted = false, cliOverrides, options = 
         merged.hitl = userExplicitHitl;
       }
     }
+    if (userExplicitApprovalMode === "cli-token" && merged.hitlApprovalMode !== "cli-token") {
+      warnings.push(
+        `Project config (${projectConfigPath}) attempted to weaken explicit user hitlApprovalMode 'cli-token' to '${String(merged.hitlApprovalMode)}'; keeping 'cli-token' (fail-closed).`,
+      );
+      merged.hitlApprovalMode = "cli-token";
+    }
   }
   if (!isTrusted) {
     stripUntrustedProjectPaths(
@@ -642,13 +739,39 @@ export function resolveFlowConfig(cwd, trusted = false, cliOverrides, options = 
     );
     merged.gates.preReviewCommands = [];
   }
+  const projectExplicitHitl =
+    isTrusted &&
+    typeof projectConfigRaw?.hitl === "string" &&
+    VALID_HITL_MODES.has(projectConfigRaw.hitl)
+      ? projectConfigRaw.hitl
+      : null;
+  const projectExplicitApprovalMode =
+    isTrusted &&
+    typeof projectConfigRaw?.hitlApprovalMode === "string" &&
+    VALID_HITL_APPROVAL_MODES.has(projectConfigRaw.hitlApprovalMode)
+      ? projectConfigRaw.hitlApprovalMode
+      : null;
+  const fileExplicitHitl = projectExplicitHitl ?? userExplicitHitl;
+  const fileExplicitApprovalMode = projectExplicitApprovalMode ?? userExplicitApprovalMode;
+  const defaultPreset = VALID_PRESETS.has(defaultConfig.preset) ? defaultConfig.preset : "strict";
+
   const configFloorHitl = VALID_HITL_MODES.has(merged.hitl)
     ? merged.hitl
     : VALID_HITL_MODES.has(defaultConfig.hitl)
       ? defaultConfig.hitl
       : "strict";
 
-  if (applyCliOverrides(merged, cliOverrides, isTrusted, cwdResolved, warnings, configFloorHitl)) {
+  if (
+    applyCliOverrides(
+      merged,
+      cliOverrides,
+      isTrusted,
+      cwdResolved,
+      warnings,
+      configFloorHitl,
+      defaultPreset,
+    )
+  ) {
     configSources.push("cli");
   }
 
@@ -662,6 +785,12 @@ export function resolveFlowConfig(cwd, trusted = false, cliOverrides, options = 
   );
 
   validateNumericPolicies(merged, defaultConfig, warnings);
+  enforceEffectiveHitlPolicies(merged, warnings, {
+    fileExplicitHitl,
+    fileExplicitApprovalMode,
+    cliOverrodePreset: cliOverrides?.preset !== undefined,
+    cliOverrodeHitl: cliOverrides?.hitl !== undefined,
+  });
   const resolvedSlots = resolveAllSlots(merged, defaultConfig, warnings);
 
   return {
@@ -678,7 +807,7 @@ export function resolveFlowConfig(cwd, trusted = false, cliOverrides, options = 
 
 export function formatConfigSummary(config) {
   const lines = [
-    `agy-ticket-flow config | preset=${config.preset} | hitl=${config.hitl} | trusted=${config.trusted}`,
+    `agy-ticket-flow config | preset=${config.preset} | hitl=${config.hitl} | approvalMode=${config.hitlApprovalMode ?? "cli-token"} | trusted=${config.trusted}`,
   ];
   if (config.projectConfigIgnored) {
     lines.push("Project config: IGNORED (untrusted workspace)");

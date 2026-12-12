@@ -9,6 +9,14 @@ export const MAX_ALLOWED_FIX_ROUNDS = 10;
 export const MAX_ARG_DEPTH = 8;
 export const MAX_OBJECT_FIELDS = 24;
 
+const WRITE_SCOPE_KEYS = [
+  "writableFiles",
+  "writeBoundaries",
+  "forbiddenFiles",
+  "deniedWriteBoundaries",
+  "relatedFiles",
+];
+
 // Strict whitelist of permitted workflow Args keys.
 // Intentionally OMITS `preReviewCommands` (RT-05) and `hitlFloor` (RT-01).
 export const ALLOWED_WORKFLOW_ARG_KEYS = new Set([
@@ -33,6 +41,7 @@ export const ALLOWED_WORKFLOW_ARG_KEYS = new Set([
   "redteamMode",
   "sizing",
   "affectedFiles",
+  ...WRITE_SCOPE_KEYS,
   "hitl",
   "planApproved",
   "approvedPlanDigest",
@@ -823,6 +832,17 @@ function validateJsonSafeNode(value, depth, seen, pathLabel) {
   }
 }
 
+function validateWriteScope(rawArgs) {
+  for (const key of WRITE_SCOPE_KEYS) {
+    if (!Object.hasOwn(rawArgs, key)) continue;
+    const paths = rawArgs[key];
+    if (!Array.isArray(paths) || !paths.every((p) => typeof p === "string" && p.trim())) {
+      return `Workflow arg '${key}' must be an array of non-empty strings.`;
+    }
+  }
+  return null;
+}
+
 function validateTypedArgFields(rawArgs) {
   if (rawArgs.ticket !== undefined) {
     if (typeof rawArgs.ticket !== "string" && !isPlainObject(rawArgs.ticket)) {
@@ -901,6 +921,8 @@ function validateTypedArgFields(rawArgs) {
       return `Workflow arg '${strKey}' must be a string.`;
     }
   }
+  const scopeError = validateWriteScope(rawArgs);
+  if (scopeError) return scopeError;
   if (rawArgs.affectedFiles !== undefined) {
     if (
       !Array.isArray(rawArgs.affectedFiles) ||
@@ -982,14 +1004,16 @@ export function prepareBoundedWorkflowArgs(rawArgs, options = {}) {
       : SAFE_ARG_PAYLOAD_BYTES;
   const budgetBytes = Math.min(requestedBudget, MAX_ARG_PAYLOAD_BYTES);
 
-  if (!isPlainObject(rawArgs)) {
+  // Check scope before sanitizing. Silently dropping a malformed list can widen access.
+  const inputError = isPlainObject(rawArgs) ? validateWriteScope(rawArgs) : "Workflow args must be a plain JSON object.";
+  if (inputError) {
     return {
       args: {},
       byteLength: 2,
       budgetBytes,
       trimmed: false,
       trimActions: [],
-      validationError: "Workflow args must be a plain JSON object.",
+      validationError: inputError,
     };
   }
 

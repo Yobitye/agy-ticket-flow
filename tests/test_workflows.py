@@ -1149,20 +1149,97 @@ class TestGeneratedPythonWorkflows(unittest.TestCase):
                 self.assertEqual(tool_calls[0][0], "run_command")
                 self.assertEqual(tool_calls[0][1]["CommandLine"], "python3 -c 'print(1)'")
 
-                # Trusted fallback without call_tool: safe shell=False command succeeds, shell metacharacters rejected!
+                # Omitting Args.trusted on an operator-trusted workspace inherits trustedWorkspace=True automatically!
+                inherited_tool_res = asyncio.run(
+                    run_generated_workflow(
+                        WORKFLOWS_DIR / "fast.py",
+                        {
+                            "ticket": "Inherited trust call_tool gate",
+                            "cwd": str(repo_dir),
+                            "artifactDir": str(Path(tmp) / "art-trusted-inherited"),
+                        },
+                        fast_ok_handler,
+                        str(repo_dir),
+                        call_tool_fn=mock_call_tool,
+                    )
+                )
+                self.assertEqual(inherited_tool_res["output"]["status"], "delivered")
+                self.assertEqual(len(tool_calls), 2)
+
+                # Explicit Args.trusted=False still opts out even on a trusted workspace
+                opt_out_res = asyncio.run(
+                    run_generated_workflow(
+                        WORKFLOWS_DIR / "fast.py",
+                        {
+                            "ticket": "Explicit opt-out gate",
+                            "cwd": str(repo_dir),
+                            "artifactDir": str(Path(tmp) / "art-trusted-optout"),
+                            "trusted": False,
+                        },
+                        fast_ok_handler,
+                        str(repo_dir),
+                        call_tool_fn=mock_call_tool,
+                    )
+                )
+                self.assertEqual(opt_out_res["output"]["status"], "delivered")
+                self.assertEqual(len(tool_calls), 2, "Explicit trusted=False must skip project preReviewCommands")
+
+                # Trusted fallback without call_tool: safe shell=False single & sequential `&&` chains succeed,
+                # short-circuit on non-zero exit, preserve quoted `&&`/`&`, and reject all unsafe shell metacharacters!
                 safe_fallback = asyncio.run(
                     prelude.run_host_gates(["python3 -c 'print(42)'"], str(repo_dir), trusted=True)
                 )
                 self.assertEqual(safe_fallback["ok"], True)
                 self.assertIn("42", safe_fallback["results"][0]["output"])
 
-                pwned_meta = Path(tmp) / "pwned_meta"
-                meta_fallback = asyncio.run(
-                    prelude.run_host_gates([f"echo ok && touch {pwned_meta}"], str(repo_dir), trusted=True)
+                chain_fallback = asyncio.run(
+                    prelude.run_host_gates(
+                        ["python3 -c 'print(\"seg1 && lit & ok\")' && python3 -c 'print(\"seg2\")'"],
+                        str(repo_dir),
+                        trusted=True,
+                    )
                 )
-                self.assertEqual(meta_fallback["ok"], False)
-                self.assertIn("shell metacharacters", meta_fallback["error"])
-                self.assertFalse(pwned_meta.exists())
+                self.assertEqual(chain_fallback["ok"], True, chain_fallback)
+                self.assertIn("seg1 && lit & ok", chain_fallback["results"][0]["output"])
+                self.assertIn("seg2", chain_fallback["results"][0]["output"])
+
+                # Short-circuit: second segment must NOT execute when first exits non-zero
+                short_circuit_marker = Path(tmp) / "should_not_exist_sc"
+                sc_res = asyncio.run(
+                    prelude.run_host_gates(
+                        [f"python3 -c 'raise SystemExit(1)' && touch {short_circuit_marker}"],
+                        str(repo_dir),
+                        trusted=True,
+                    )
+                )
+                self.assertEqual(sc_res["ok"], False)
+                self.assertEqual(sc_res["results"][0]["exitCode"], 1)
+                self.assertFalse(short_circuit_marker.exists(), "Failed first segment must short-circuit && chain")
+
+                # All unsafe shell metacharacters, malformed && chains, and shell builtins MUST be rejected fail-closed!
+                pwned_meta = Path(tmp) / "pwned_meta"
+                unsafe_cmds = [
+                    f"echo ok; touch {pwned_meta}",
+                    f"echo ok | cat",
+                    f"echo ok || touch {pwned_meta}",
+                    f"echo ok & touch {pwned_meta}",
+                    f"echo ok &&& touch {pwned_meta}",
+                    f"echo $(touch {pwned_meta})",
+                    f"echo `touch {pwned_meta}`",
+                    f"echo hi > {pwned_meta}",
+                    f"echo ok\ntouch {pwned_meta}",
+                    "echo ok &&",
+                    "&& echo ok",
+                    "echo ok &&   && echo ok2",
+                    f"cd /tmp && touch {pwned_meta}",
+                ]
+                for bad_cmd in unsafe_cmds:
+                    meta_fallback = asyncio.run(
+                        prelude.run_host_gates([bad_cmd], str(repo_dir), trusted=True)
+                    )
+                    self.assertEqual(meta_fallback["ok"], False, f"Expected rejection for: {bad_cmd!r}")
+                    self.assertTrue(meta_fallback.get("error"), f"Expected error message for: {bad_cmd!r}")
+                    self.assertFalse(pwned_meta.exists(), f"Side effect occurred for rejected command: {bad_cmd!r}")
 
     def test_f09_capture_workspace_diff_includes_untracked_and_reports_non_git_error(self):
         prelude = load_prelude_module()
@@ -2489,9 +2566,10 @@ class TestGeneratedPythonWorkflows(unittest.TestCase):
                 self.assertEqual(res["output"]["status"], "delivered")
                 art_path = Path(res["output"]["artifacts"]["dir"]).resolve()
                 expected_root = (env_dirs["state_dir"] / "artifacts" / prelude.compute_workspace_hash(str(repo_dir))).resolve()
-                self.assertEqual(art_path.parent, expected_root)
-                self.assertEqual(art_path.name, "T-SAFE-ART")
+                self.assertEqual(art_path.parent, expected_root / "T-SAFE-ART")
+                self.assertEqual(art_path.name, "m-safe-art")
                 self.assertFalse(str(art_path).startswith("/tmp/agy-ticket-flow-artifacts"))
+                self.assertEqual(stat.S_IMODE(os.stat(art_path.parent).st_mode), 0o700)
                 self.assertEqual(stat.S_IMODE(os.stat(art_path).st_mode), 0o700)
 
     def test_fuzzy_duplicate_finding_dedup_parity_and_approval_command_and_session_guards(self):
@@ -2974,6 +3052,545 @@ class TestGeneratedPythonWorkflows(unittest.TestCase):
                 )
                 self.assertEqual(res2["output"]["status"], "delivered")
                 self.assertFalse(any(c["type_name"] == "ticket-flow-worker" for c in res2["invocations"]))
+
+    def test_post_review_1_plugindata_split_brain_e2e_workflow_and_hook(self):
+        """E2E regression: Hook has PLUGIN_DATA set while Python standard.py & operator CLI do NOT."""
+        with tempfile.TemporaryDirectory(prefix="agy-wf-plugindata-") as tmp:
+            repo_dir = Path(tmp) / "repo"
+            init_real_git_repo(repo_dir)
+            agy_cfg_dir = Path(tmp) / "agy-cfg"
+            fake_plugin_data = Path(tmp) / "plugin-data"
+            agy_cfg_dir.mkdir(parents=True, exist_ok=True)
+            fake_plugin_data.mkdir(parents=True, exist_ok=True)
+
+            keys = ("AGY_TICKET_FLOW_STATE_DIR", "AGY_CONFIG_DIR", "PLUGIN_DATA")
+            prev = {k: os.environ.get(k) for k in keys}
+            os.environ.pop("AGY_TICKET_FLOW_STATE_DIR", None)
+            os.environ.pop("PLUGIN_DATA", None)
+            os.environ["AGY_CONFIG_DIR"] = str(agy_cfg_dir)
+            try:
+                art_dir = Path(tmp) / "art-pd"
+                plan = {
+                    "ticketId": "T-PD-E2E",
+                    "sizing": "S",
+                    "needPlanRedteam": False,
+                    "sharedContractFiles": [],
+                    "tasks": [
+                        {
+                            "key": "impl",
+                            "title": "Implement change",
+                            "agentSlot": "worker",
+                            "dependsOn": [],
+                            "worktree": False,
+                            "writeBoundaries": ["src/existing-a.ts"],
+                            "readHints": ["src/existing-a.ts"],
+                            "skills": {"mandatory": [], "optional": []},
+                            "verifyCommands": ["echo ok"],
+                            "expectedOutput": "artifact:task-impl.md",
+                        }
+                    ],
+                    "reviewPlan": {"reviewerSkills": [], "redteamSkills": []},
+                }
+
+                def pause_handler(call):
+                    if call["type_name"] == "ticket-flow-scout":
+                        return "# Context\n- `src/existing-a.ts`"
+                    if call["type_name"] == "ticket-flow-planner":
+                        return plan
+                    raise AssertionError(f"Unexpected pre-approval call: {call}")
+
+                paused = asyncio.run(
+                    run_generated_workflow(
+                        WORKFLOWS_DIR / "standard.py",
+                        {
+                            "ticket": {"id": "T-PD-E2E", "goal": "Verify PLUGIN_DATA convergence"},
+                            "missionId": "m-pd-e2e",
+                            "cwd": str(repo_dir),
+                            "artifactDir": str(art_dir),
+                        },
+                        pause_handler,
+                        str(repo_dir),
+                    )
+                )
+                self.assertEqual(paused["output"]["status"], "awaiting_plan_approval")
+                digest = paused["output"]["pendingPlanDigest"]
+
+                # Operator CLI runs WITHOUT PLUGIN_DATA
+                run_guard_cli("grant-approval", "--mission", "m-pd-e2e", "--digest", digest, "--cwd", str(repo_dir))
+
+                # Hook runs WITH PLUGIN_DATA injected (simulating installed Antigravity plugin)
+                hook_env = os.environ.copy()
+                hook_env["PLUGIN_DATA"] = str(fake_plugin_data)
+                hook_payload = {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(repo_dir),
+                    "conversationId": "conv-pd-e2e",
+                    "toolCall": {
+                        "id": "tc-pd-e2e",
+                        "name": "run_workflow",
+                        "args": {
+                            "ScriptPath": str(WORKFLOWS_DIR / "standard.py"),
+                            "Args": {
+                                "missionId": "m-pd-e2e",
+                                "planApproved": True,
+                                "approvedPlanDigest": digest,
+                            },
+                        },
+                    },
+                }
+                hook_proc = subprocess.run(
+                    ["node", str(ROOT / "hooks" / "guard.mjs")],
+                    cwd=str(ROOT),
+                    input=json.dumps(hook_payload),
+                    capture_output=True,
+                    text=True,
+                    env=hook_env,
+                    check=True,
+                )
+                self.assertEqual(json.loads(hook_proc.stdout)["decision"], "allow")
+
+                # Python workflow resumes WITHOUT PLUGIN_DATA and consumes the same grant cleanly
+                def resume_handler(call):
+                    if call["type_name"] == "ticket-flow-worker":
+                        (repo_dir / "src" / "existing-a.ts").write_text("export const existingA = 'v2';\n", encoding="utf-8")
+                        return worker_ok("Updated", ["src/existing-a.ts"])
+                    if call["type_name"] == "ticket-flow-reviewer":
+                        return {"source": "reviewer", "verdict": "OK", "findings": []}
+                    if call["type_name"] == "ticket-flow-redteam":
+                        return {"source": "redteam", "verdict": "OK", "findings": []}
+                    raise AssertionError(call)
+
+                delivered = asyncio.run(
+                    run_generated_workflow(
+                        WORKFLOWS_DIR / "standard.py",
+                        {
+                            "missionId": "m-pd-e2e",
+                            "cwd": str(repo_dir),
+                            "artifactDir": str(art_dir),
+                            "planApproved": True,
+                            "approvedPlanDigest": digest,
+                        },
+                        resume_handler,
+                        str(repo_dir),
+                    )
+                )
+                self.assertEqual(delivered["output"]["status"], "delivered")
+                self.assertEqual(list(fake_plugin_data.iterdir()), [])
+            finally:
+                for k, v in prev.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_post_review_2_run_host_gates_10s_background_fail_closed_and_polling(self):
+        """Regression: run_host_gates never false-greens on >10s background tasks or missing exit codes."""
+        prelude = load_prelude_module()
+        with tempfile.TemporaryDirectory(prefix="agy-wf-gates-bg-") as tmp:
+            repo_dir = Path(tmp) / "repo"
+            init_real_git_repo(repo_dir)
+
+            # 1. Backgrounded >10s task with no manage_task support -> MUST fail closed (NOT ok=True!)
+            async def bg_no_manage(name, **kwargs):
+                if name == "run_command":
+                    return "Tool is running as a background task with task id: conv/task-1\nStatus: RUNNING"
+                raise RuntimeError("manage_task not permitted in workflow")
+
+            prelude.call_tool = bg_no_manage
+            try:
+                res_no_manage = asyncio.run(
+                    prelude.run_host_gates(["npm test"], str(repo_dir), timeout_sec=5, trusted=True, poll_interval_sec=0.01)
+                )
+                self.assertEqual(res_no_manage["ok"], False)
+                self.assertIn("manage_task", res_no_manage["error"])
+
+                # 2. Backgrounded task polled via manage_task -> returns real exit code 1 -> MUST fail
+                polls = {"count": 0}
+
+                async def bg_poll_fail(name, **kwargs):
+                    if name == "run_command":
+                        return "Tool is running as a background task with task id: conv/task-2"
+                    if name == "manage_task" and kwargs.get("Action") == "status":
+                        polls["count"] += 1
+                        if polls["count"] == 1:
+                            return "Task: conv/task-2\nStatus: RUNNING\nLog output:\nstill running..."
+                        return "Task: conv/task-2\nStatus: COMPLETED\nCommand exited with code 1\nFAIL test_x"
+                    raise AssertionError((name, kwargs))
+
+                prelude.call_tool = bg_poll_fail
+                res_poll_fail = asyncio.run(
+                    prelude.run_host_gates(["npm test"], str(repo_dir), timeout_sec=5, trusted=True, poll_interval_sec=0.01)
+                )
+                self.assertEqual(res_poll_fail["ok"], False)
+                self.assertEqual(res_poll_fail["results"][0]["exitCode"], 1)
+                self.assertEqual(polls["count"], 2)
+
+                # 3. Backgrounded task polled via manage_task -> returns real exit code 0 -> passes!
+                polls_ok = {"count": 0}
+
+                async def bg_poll_ok(name, **kwargs):
+                    if name == "run_command":
+                        return "Tool is running as a background task with task id: conv/task-3"
+                    if name == "manage_task" and kwargs.get("Action") == "status":
+                        polls_ok["count"] += 1
+                        if polls_ok["count"] == 1:
+                            return "Task: conv/task-3\nStatus: RUNNING"
+                        return "Task: conv/task-3\nStatus: COMPLETED\nCommand exited with code 0\nALL PASS"
+                    raise AssertionError((name, kwargs))
+
+                prelude.call_tool = bg_poll_ok
+                res_poll_ok = asyncio.run(
+                    prelude.run_host_gates(["npm test"], str(repo_dir), timeout_sec=5, trusted=True, poll_interval_sec=0.01)
+                )
+                self.assertEqual(res_poll_ok["ok"], True)
+                self.assertEqual(res_poll_ok["results"][0]["exitCode"], 0)
+
+                # 4. Output without any explicit exit code -> MUST fail closed
+                async def no_exit_code(name, **kwargs):
+                    return "Some opaque output without any exit status"
+
+                prelude.call_tool = no_exit_code
+                res_unknown = asyncio.run(
+                    prelude.run_host_gates(["npm test"], str(repo_dir), timeout_sec=5, trusted=True, poll_interval_sec=0.01)
+                )
+                self.assertEqual(res_unknown["ok"], False)
+                self.assertIn("explicit exit code", res_unknown["error"])
+
+                # 5. Synchronous string with explicit "Command exited with code 0" -> passes
+                async def sync_ok_str(name, **kwargs):
+                    return "Command exited with code 0\n\nCommand output:\nok"
+
+                prelude.call_tool = sync_ok_str
+                res_sync_ok = asyncio.run(
+                    prelude.run_host_gates(["npm test"], str(repo_dir), timeout_sec=5, trusted=True, poll_interval_sec=0.01)
+                )
+                self.assertEqual(res_sync_ok["ok"], True)
+                self.assertEqual(res_sync_ok["results"][0]["exitCode"], 0)
+
+                # 6. Backgrounded task that never finishes -> kills task and fails closed on timeout
+                killed = []
+
+                async def bg_timeout(name, **kwargs):
+                    if name == "run_command":
+                        return "Tool is running as a background task with task id: conv/task-hang"
+                    if name == "manage_task" and kwargs.get("Action") == "status":
+                        return "Task: conv/task-hang\nStatus: RUNNING"
+                    if name == "manage_task" and kwargs.get("Action") == "kill":
+                        killed.append(kwargs.get("TaskId"))
+                        return "Killed"
+                    raise AssertionError((name, kwargs))
+
+                prelude.call_tool = bg_timeout
+                res_to = asyncio.run(
+                    prelude.run_host_gates(["npm test"], str(repo_dir), timeout_sec=1, trusted=True, poll_interval_sec=0.05)
+                )
+                self.assertEqual(res_to["ok"], False)
+                self.assertIn("timed out", res_to["error"])
+                self.assertEqual(killed, ["conv/task-hang"])
+            finally:
+                if hasattr(prelude, "call_tool"):
+                    delattr(prelude, "call_tool")
+
+    def test_post_review_3_stage4_write_boundary_and_conflict_marker_audits(self):
+        """Regression: Stage 4 remediation must enforce plan writeBoundaries and scan conflict markers fail-closed."""
+        with tempfile.TemporaryDirectory(prefix="agy-wf-stage4-audit-") as tmp:
+            # A. standard.py: Stage 4 fix silently edits file outside writeBoundaries -> blocked fail-closed!
+            repo_std = Path(tmp) / "repo-std"
+            init_real_git_repo(repo_std)
+            with isolated_env(tmp, user_config={"hitl": "auto"}):
+                plan_std = {
+                    "ticketId": "T-S4-BND",
+                    "sizing": "S",
+                    "needPlanRedteam": False,
+                    "sharedContractFiles": [],
+                    "tasks": [
+                        {
+                            "key": "t1",
+                            "title": "Edit existing-a only",
+                            "agentSlot": "worker",
+                            "dependsOn": [],
+                            "worktree": False,
+                            "writeBoundaries": ["src/existing-a.ts"],
+                            "readHints": ["src/existing-a.ts"],
+                            "skills": {"mandatory": [], "optional": []},
+                            "verifyCommands": ["echo ok"],
+                            "expectedOutput": "artifact:task-t1.md",
+                        }
+                    ],
+                    "reviewPlan": {"reviewerSkills": [], "redteamSkills": []},
+                }
+
+                worker_turns = {"n": 0}
+
+                def std_handler(call):
+                    if call["type_name"] == "ticket-flow-scout":
+                        return "# Context\n- `src/existing-a.ts`"
+                    if call["type_name"] == "ticket-flow-planner":
+                        return plan_std
+                    if call["type_name"] == "ticket-flow-worker":
+                        worker_turns["n"] += 1
+                        if worker_turns["n"] == 1:
+                            (repo_std / "src" / "existing-a.ts").write_text("export const existingA = 'v2';\n", encoding="utf-8")
+                            return worker_ok("Stage 2 edit", ["src/existing-a.ts"])
+                        # Stage 4 fix secretly modifies src/index.ts outside writeBoundaries and omits it from changedFiles!
+                        (repo_std / "src" / "index.ts").write_text("// out-of-bounds edit\n", encoding="utf-8")
+                        return worker_ok("Stage 4 sneaky fix", ["src/existing-a.ts"])
+                    if call["type_name"] == "ticket-flow-reviewer":
+                        return blocking_finding("reviewer", "RV-S4-1")
+                    if call["type_name"] == "ticket-flow-redteam":
+                        return {"source": "redteam", "verdict": "OK", "findings": []}
+                    raise AssertionError(call)
+
+                res_std = asyncio.run(
+                    run_generated_workflow(
+                        WORKFLOWS_DIR / "standard.py",
+                        {
+                            "ticket": {"id": "T-S4-BND", "goal": "Stage 4 boundary test"},
+                            "cwd": str(repo_std),
+                            "artifactDir": str(Path(tmp) / "art-std"),
+                            "maxFixRounds": 1,
+                        },
+                        std_handler,
+                        str(repo_std),
+                    )
+                )
+                self.assertEqual(res_std["output"]["status"], "residual_risk")
+                self.assertEqual(res_std["output"]["stopReason"], "gate_failed")
+                self.assertIn("violated plan writeBoundaries", res_std["output"]["error"])
+                self.assertIn("src/index.ts", res_std["output"]["error"])
+
+            # B. strict.py: Stage 4 fix leaves Git conflict markers inside writeBoundaries -> blocked fail-closed!
+            repo_strict = Path(tmp) / "repo-strict"
+            init_real_git_repo(repo_strict)
+            with isolated_env(tmp):
+                plan_strict = {
+                    "ticketId": "T-S4-CM",
+                    "sizing": "L",
+                    "needPlanRedteam": True,
+                    "sharedContractFiles": [],
+                    "tasks": [
+                        {
+                            "key": "t1",
+                            "title": "Strict edit",
+                            "agentSlot": "worker",
+                            "dependsOn": [],
+                            "worktree": False,
+                            "writeBoundaries": ["src/existing-a.ts"],
+                            "readHints": ["src/existing-a.ts"],
+                            "skills": {"mandatory": [], "optional": []},
+                            "verifyCommands": ["echo ok"],
+                            "expectedOutput": "artifact:task-t1.md",
+                        }
+                    ],
+                    "reviewPlan": {"reviewerSkills": [], "redteamSkills": []},
+                }
+
+                def strict_pause_handler(call):
+                    if call["type_name"] == "ticket-flow-scout":
+                        return "# Context\n- `src/existing-a.ts`"
+                    if call["type_name"] == "ticket-flow-planner":
+                        return plan_strict
+                    if call["type_name"] == "ticket-flow-redteam":
+                        return {"source": "redteam", "verdict": "OK", "findings": []}
+                    raise AssertionError(call)
+
+                art_strict = Path(tmp) / "art-strict"
+                paused_strict = asyncio.run(
+                    run_generated_workflow(
+                        WORKFLOWS_DIR / "strict.py",
+                        {
+                            "ticket": {"id": "T-S4-CM", "goal": "Stage 4 conflict marker test"},
+                            "missionId": "m-s4-cm",
+                            "cwd": str(repo_strict),
+                            "artifactDir": str(art_strict),
+                        },
+                        strict_pause_handler,
+                        str(repo_strict),
+                    )
+                )
+                digest_strict = paused_strict["output"]["pendingPlanDigest"]
+                run_guard_cli("grant-approval", "--mission", "m-s4-cm", "--digest", digest_strict, "--cwd", str(repo_strict))
+
+                strict_worker_turns = {"n": 0}
+
+                def strict_resume_handler(call):
+                    if call["type_name"] == "ticket-flow-worker":
+                        strict_worker_turns["n"] += 1
+                        if strict_worker_turns["n"] == 1:
+                            (repo_strict / "src" / "existing-a.ts").write_text("export const existingA = 'v2';\n", encoding="utf-8")
+                            return worker_ok("Stage 2 clean", ["src/existing-a.ts"])
+                        (repo_strict / "src" / "existing-a.ts").write_text(
+                            "<<<<<<< HEAD\nexport const existingA = 'a';\n=======\nexport const existingA = 'b';\n>>>>>>> feat\n",
+                            encoding="utf-8",
+                        )
+                        return worker_ok("Stage 4 left conflict markers", ["src/existing-a.ts"])
+                    if call["type_name"] == "ticket-flow-reviewer":
+                        return blocking_finding("reviewer", "RV-S4-CM")
+                    if call["type_name"] == "ticket-flow-redteam":
+                        return {"source": "redteam", "verdict": "OK", "findings": []}
+                    raise AssertionError(call)
+
+                res_strict = asyncio.run(
+                    run_generated_workflow(
+                        WORKFLOWS_DIR / "strict.py",
+                        {
+                            "missionId": "m-s4-cm",
+                            "cwd": str(repo_strict),
+                            "artifactDir": str(art_strict),
+                            "planApproved": True,
+                            "approvedPlanDigest": digest_strict,
+                            "maxFixRounds": 1,
+                        },
+                        strict_resume_handler,
+                        str(repo_strict),
+                    )
+                )
+                self.assertEqual(res_strict["output"]["status"], "residual_risk")
+                self.assertEqual(res_strict["output"]["stopReason"], "gate_failed")
+                self.assertIn("conflict markers", res_strict["output"]["error"])
+
+            # C. fast.py: Stage 4 fix leaves conflict markers -> blocked fail-closed!
+            repo_fast = Path(tmp) / "repo-fast"
+            init_real_git_repo(repo_fast)
+            with isolated_env(tmp, user_config={"hitl": "auto"}):
+                fast_turns = {"n": 0}
+
+                def fast_cm_handler(call):
+                    if call["type_name"] == "ticket-flow-scout":
+                        return "# Context\n- `src/existing-a.ts`"
+                    if call["type_name"] == "ticket-flow-worker":
+                        fast_turns["n"] += 1
+                        if fast_turns["n"] == 1:
+                            (repo_fast / "src" / "existing-a.ts").write_text("export const existingA = 'v2';\n", encoding="utf-8")
+                            return worker_ok("Stage 2 clean", ["src/existing-a.ts"])
+                        (repo_fast / "src" / "existing-a.ts").write_text(
+                            "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> branch\n",
+                            encoding="utf-8",
+                        )
+                        return worker_ok("Stage 4 messy", ["src/existing-a.ts"])
+                    if call["type_name"] == "ticket-flow-reviewer":
+                        return blocking_finding("reviewer", "RV-FAST-CM")
+                    raise AssertionError(call)
+
+                res_fast = asyncio.run(
+                    run_generated_workflow(
+                        WORKFLOWS_DIR / "fast.py",
+                        {
+                            "ticket": {"id": "T-FAST-CM", "goal": "Fast Stage 4 conflict marker check"},
+                            "cwd": str(repo_fast),
+                            "artifactDir": str(Path(tmp) / "art-fast"),
+                            "maxFixRounds": 1,
+                        },
+                        fast_cm_handler,
+                        str(repo_fast),
+                    )
+                )
+                self.assertEqual(res_fast["output"]["status"], "residual_risk")
+                self.assertEqual(res_fast["output"]["stopReason"], "gate_failed")
+                self.assertIn("conflict markers", res_fast["output"]["error"])
+
+    def test_post_review_4_force_ask_e2e_on_semi_auto_and_rejected_on_strict(self):
+        """E2E regression: semi-auto force_ask works end-to-end without CLI grant; strict rejects force_ask tokens."""
+        with tempfile.TemporaryDirectory(prefix="agy-wf-forceask-e2e-") as tmp:
+            repo_dir = Path(tmp) / "repo"
+            init_real_git_repo(repo_dir)
+            with isolated_env(tmp, user_config={"hitl": "semi-auto", "hitlApprovalMode": "force_ask"}):
+                art_dir = Path(tmp) / "art-fa"
+                paused = asyncio.run(
+                    run_generated_workflow(
+                        WORKFLOWS_DIR / "fast.py",
+                        {
+                            "ticket": {"id": "T-FA-E2E", "goal": "Force ask semi-auto fast flow"},
+                            "missionId": "m-fa-e2e",
+                            "cwd": str(repo_dir),
+                            "artifactDir": str(art_dir),
+                        },
+                        lambda c: "# Context\n- `src/existing-a.ts`" if c["type_name"] == "ticket-flow-scout" else (_ for _ in ()).throw(AssertionError(c)),
+                        str(repo_dir),
+                    )
+                )
+                self.assertEqual(paused["output"]["status"], "awaiting_plan_approval")
+                self.assertEqual(paused["output"]["approvalMode"], "force_ask")
+                digest = paused["output"]["pendingPlanDigest"]
+
+                # PreToolUse hook returns decision="force_ask" and mints single-use workflow token
+                hook_payload = {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(repo_dir),
+                    "conversationId": "conv-fa-e2e",
+                    "toolCall": {
+                        "id": "tc-fa-e2e",
+                        "name": "run_workflow",
+                        "args": {
+                            "ScriptPath": str(WORKFLOWS_DIR / "fast.py"),
+                            "Args": {
+                                "missionId": "m-fa-e2e",
+                                "planApproved": True,
+                                "approvedPlanDigest": digest,
+                            },
+                        },
+                    },
+                }
+                hook_proc = subprocess.run(
+                    ["node", str(ROOT / "hooks" / "guard.mjs")],
+                    cwd=str(ROOT),
+                    input=json.dumps(hook_payload),
+                    capture_output=True,
+                    text=True,
+                    env=os.environ.copy(),
+                    check=True,
+                )
+                self.assertEqual(json.loads(hook_proc.stdout)["decision"], "force_ask")
+
+                # After user approves native force_ask prompt, fast.py runs Stage 2 and delivers cleanly
+                def fast_resume(call):
+                    if call["type_name"] == "ticket-flow-worker":
+                        (repo_dir / "src" / "existing-a.ts").write_text("export const existingA = 'fa';\n", encoding="utf-8")
+                        return worker_ok("Done via force_ask", ["src/existing-a.ts"])
+                    if call["type_name"] == "ticket-flow-reviewer":
+                        return {"source": "reviewer", "verdict": "OK", "findings": []}
+                    raise AssertionError(call)
+
+                delivered = asyncio.run(
+                    run_generated_workflow(
+                        WORKFLOWS_DIR / "fast.py",
+                        {
+                            "missionId": "m-fa-e2e",
+                            "cwd": str(repo_dir),
+                            "artifactDir": str(art_dir),
+                            "planApproved": True,
+                            "approvedPlanDigest": digest,
+                        },
+                        fast_resume,
+                        str(repo_dir),
+                    )
+                )
+                self.assertEqual(delivered["output"]["status"], "delivered")
+
+                # Verify strict.py rejects a force_ask-sourced guard token even if planted in guard state
+                prelude = load_prelude_module()
+                g_state = prelude.load_guard_state(str(repo_dir))
+                g_state["planApproval"] = {
+                    "missionId": "m-strict-reject-fa",
+                    "planDigest": "e" * 64,
+                    "expiresAt": int(__import__("time").time() * 1000) + 60000,
+                    "consumed": True,
+                    "workflowConsumed": False,
+                    "approvalSource": "force_ask",
+                }
+                prelude.save_guard_state(str(repo_dir), g_state)
+                self.assertEqual(
+                    prelude.verify_and_consume_workflow_approval(
+                        cwd=str(repo_dir),
+                        mission_id="m-strict-reject-fa",
+                        plan_digest="e" * 64,
+                        plan_approved_arg=True,
+                        approved_digest_arg="e" * 64,
+                        plan_mutated=False,
+                        allow_force_ask=False,
+                    ),
+                    False,
+                )
 
 
 if __name__ == "__main__":

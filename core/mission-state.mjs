@@ -5,6 +5,8 @@ import {
   computeWorkspaceHash,
   getTicketFlowStateRoot,
   isPathWithinDir,
+  VALID_HITL_APPROVAL_MODES,
+  VALID_HITL_MODES,
   VALID_PRESETS,
 } from "./config.mjs";
 
@@ -229,6 +231,27 @@ export function isValidMissionFlowState(value) {
     return false;
   }
   if (value.approvedPlanDigest !== undefined && typeof value.approvedPlanDigest !== "string") {
+    return false;
+  }
+  if (
+    value.requiredHitl !== undefined &&
+    (typeof value.requiredHitl !== "string" ||
+      (value.requiredHitl !== "" && !VALID_HITL_MODES.has(value.requiredHitl)))
+  ) {
+    return false;
+  }
+  if (
+    value.requiredApprovalMode !== undefined &&
+    (typeof value.requiredApprovalMode !== "string" ||
+      (value.requiredApprovalMode !== "" && !VALID_HITL_APPROVAL_MODES.has(value.requiredApprovalMode)))
+  ) {
+    return false;
+  }
+  if (
+    value.approvalMode !== undefined &&
+    (typeof value.approvalMode !== "string" ||
+      (value.approvalMode !== "" && !VALID_HITL_APPROVAL_MODES.has(value.approvalMode)))
+  ) {
     return false;
   }
   if (typeof value.nextReadyAction !== "string" || typeof value.updatedAt !== "string") return false;

@@ -37,7 +37,7 @@ import {
   partitionSkillDelivery,
   scanSkillCatalog,
 } from "../core/skill-index.mjs";
-import { dispatchToolCall } from "../mcp/server.mjs";
+import { assertTrustedWorkspace, dispatchToolCall } from "../mcp/server.mjs";
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -59,10 +59,24 @@ function defineSafeProperty(target, key, value) {
 }
 
 function requireCwd(args, cmdName) {
-  if (typeof args?.cwd !== "string" || !args.cwd.trim()) {
+  if (typeof args?.cwd !== "string" || !args.cwd.trim() || args.cwd.includes("\0")) {
     throw new Error(`${cmdName} requires an explicit non-empty 'cwd' string.`);
   }
   return path.resolve(args.cwd.trim());
+}
+
+function parseOptionalCwd(args, cmdName) {
+  if (!Object.prototype.hasOwnProperty.call(args, "cwd") || args.cwd === undefined) {
+    return undefined;
+  }
+  if (typeof args.cwd !== "string") {
+    throw new Error(`${cmdName}: 'cwd' must be a string when provided (fail-closed).`);
+  }
+  if (args.cwd.includes("\0")) {
+    throw new Error(`${cmdName}: 'cwd' must not contain NUL bytes (fail-closed).`);
+  }
+  const trimmed = args.cwd.trim();
+  return trimmed.length > 0 ? path.resolve(trimmed) : undefined;
 }
 
 function formatSkillCatalogSummary(catalog, matchResult) {
@@ -133,7 +147,7 @@ export async function dispatchBridgeCommand(cmdName, args = {}) {
   switch (cmdName) {
     case "_bridge_resolve_config": {
       const cwd = requireCwd(args, "_bridge_resolve_config");
-      const trusted = args.trusted === true;
+      const trusted = assertTrustedWorkspace(cwd, args.trusted, "_bridge_resolve_config");
       const overrides = {};
       if (isPlainObject(args.overrides)) {
         if (args.overrides.preset !== undefined) overrides.preset = args.overrides.preset;
@@ -160,9 +174,8 @@ export async function dispatchBridgeCommand(cmdName, args = {}) {
     }
 
     case "_bridge_validate_plan": {
-      const hasCwd = typeof args.cwd === "string" && args.cwd.trim().length > 0;
-      const cwd = hasCwd ? path.resolve(args.cwd.trim()) : undefined;
-      const trusted = args.trusted === true;
+      const cwd = parseOptionalCwd(args, "_bridge_validate_plan");
+      const trusted = assertTrustedWorkspace(cwd, args.trusted, "_bridge_validate_plan");
 
       let config = cwd
         ? resolveFlowConfig(cwd, trusted, undefined, { packageRoot })
@@ -217,7 +230,7 @@ export async function dispatchBridgeCommand(cmdName, args = {}) {
 
     case "_bridge_match_skills": {
       const cwd = requireCwd(args, "_bridge_match_skills");
-      const trusted = args.trusted === true;
+      const trusted = assertTrustedWorkspace(cwd, args.trusted, "_bridge_match_skills");
       const config = resolveFlowConfig(cwd, trusted, undefined, { packageRoot });
       const catalog = scanSkillCatalog(cwd, config, { packageRoot });
       const matchResult = matchSkillsForTicket(catalog, {
@@ -254,7 +267,7 @@ export async function dispatchBridgeCommand(cmdName, args = {}) {
 
     case "_bridge_render_role_skills": {
       const cwd = requireCwd(args, "_bridge_render_role_skills");
-      const trusted = args.trusted === true;
+      const trusted = assertTrustedWorkspace(cwd, args.trusted, "_bridge_render_role_skills");
       const config = resolveFlowConfig(cwd, trusted, undefined, { packageRoot });
       const effectiveEnforceMandatoryRead =
         typeof args.enforceMandatoryRead === "boolean"
@@ -441,6 +454,9 @@ export async function dispatchBridgeCommand(cmdName, args = {}) {
 
       const activeP0 = applied ? applied.p0 : merged.p0;
       const activeP1 = applied ? applied.p1 : merged.p1;
+      const effectiveVerdictConflicts = Array.isArray(args.verdictConflicts)
+        ? args.verdictConflicts
+        : merged.verdictConflicts;
 
       let residualRiskMemo = null;
       let residualRiskMarkdown = "";
@@ -453,6 +469,7 @@ export async function dispatchBridgeCommand(cmdName, args = {}) {
           unresolvedP0s: activeP0,
           unresolvedP1s: activeP1,
           errorDetail: args.errorDetail,
+          verdictConflicts: effectiveVerdictConflicts,
         });
         residualRiskMarkdown = formatResidualRiskMarkdown(residualRiskMemo);
       }
@@ -461,6 +478,8 @@ export async function dispatchBridgeCommand(cmdName, args = {}) {
         merged,
         disputes,
         applied,
+        rejectedFindings: merged.rejectedFindings,
+        verdictConflicts: merged.verdictConflicts,
         residualRiskMemo,
         residualRiskMarkdown,
       };
@@ -472,8 +491,7 @@ export async function dispatchBridgeCommand(cmdName, args = {}) {
       }
       const boundaries = args.boundaries;
       const paths = args.paths;
-      const hasCwd = typeof args.cwd === "string" && args.cwd.trim().length > 0;
-      const cwd = hasCwd ? path.resolve(args.cwd.trim()) : null;
+      const cwd = parseOptionalCwd(args, "_bridge_check_boundaries") ?? null;
       const realRoot = cwd ? safeRealpath(cwd) : null;
 
       const violations = [];

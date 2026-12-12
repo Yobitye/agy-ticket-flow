@@ -9,7 +9,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "edit_file|write_file|run_command|run_workflow|invoke_subagent|call_mcp_tool",
+        "matcher": "edit_file|write_file|run_command|run_workflow|invoke_subagent|call_mcp_tool|mcp_.*",
         "hooks": [
           {
             "type": "command",
@@ -21,7 +21,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "edit_file|write_file|run_command|run_workflow|invoke_subagent",
+        "matcher": "run_workflow|invoke_subagent",
         "hooks": [
           {
             "type": "command",

@@ -78,7 +78,7 @@
 ## 7. 终审准出门禁实跑结果与后续非阻断项
 
 ```bash
-cd /home/yoye/杂七杂八小脑洞/agy-ticket-flow
+cd ./agy-ticket-flow
 node ./scripts/build-workflows.mjs --check          # exit 0: byte-for-byte match
 node ./scripts/validate-plan.mjs --self-test        # exit 0: selfTest passed
 PYTHONDONTWRITEBYTECODE=1 npm test                  # exit 0: Node 34/34 + Python 14/14 = 48/48 (0 skipped)

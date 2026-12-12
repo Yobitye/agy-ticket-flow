@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Antigravity native plugin port of pi-ticket-flow: modular ticket-driven multi-agent engineering workflow with zero-dependency MCP engine, hooks guardrails, and Python run_workflow presets.",
   "type": "module",
-  "license": "MIT",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "engines": {
     "node": ">=20.0.0"
   },

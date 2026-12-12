@@ -16,6 +16,7 @@ import {
   saveGuardState,
 } from "../core/guard-policy.mjs";
 import {
+  dispatchToolCall,
   MAX_FRAME_BYTES,
   TOOL_DEFINITIONS,
   TOOL_DEFINITIONS_CTL,
@@ -28,6 +29,29 @@ const SERVER_CTL = path.join(ROOT, "mcp", "server-ctl.mjs");
 const GUARD_HOOK = path.join(ROOT, "hooks", "guard.mjs");
 const GUARD_CLI = path.join(ROOT, "scripts", "ticket-flow-guard.mjs");
 const CLI_BRIDGE = path.join(ROOT, "scripts", "ticket-flow-cli.mjs");
+
+it("flow_prepare_args keeps fast write scope intact or returns a validation error", async () => {
+  const scope = {
+    writableFiles: ["src/types.ts"],
+    writeBoundaries: [],
+    relatedFiles: ["src/index.ts"],
+    forbiddenFiles: ["src/{index,main}.ts"],
+    deniedWriteBoundaries: ["src/legacy"],
+  };
+  const prepare = (args, maxBytes) =>
+    dispatchToolCall("flow_prepare_args", { args, maxBytes }, { mode: "ro" });
+  const prepared = await prepare({ ...scope, skillCatalogSummary: "x".repeat(4096) }, 512);
+  assert.equal(prepared.validationError, null);
+  for (const [key, value] of Object.entries(scope)) {
+    assert.deepEqual(prepared.args[key], value);
+    for (const invalid of [null, "src/*.ts", [42], ["   "]]) {
+      assert.match((await prepare({ [key]: invalid })).validationError, new RegExp(key));
+    }
+  }
+  const oversized = await prepare(scope, 64);
+  assert.ok(oversized.validationError);
+  assert.deepEqual(oversized.args, scope);
+});
 
 function makeIsolatedEnv(tmpDir) {
   const env = {
@@ -398,6 +422,7 @@ describe("F-12 MCP stdio framing, JSON-RPC id:null, validation, oversized frame 
       assert.match(ctlErrors[2].result.content[0].text, /cannot set planApproved=true/i);
 
       // flow_match_skills respects enforceMandatoryRead: false vs true
+      assert.equal(runGuardCli(["trust", "--on", "--cwd", wsDir], env).status, 0);
       fs.writeFileSync(
         path.join(wsDir, ".agents", "ticket-flow.json"),
         JSON.stringify({ skillDirs: ["./custom-skills"], skillPolicy: { enforceMandatoryRead: false } }),
@@ -1802,6 +1827,8 @@ describe("Single-Source Node CLI Bridge (_bridge_* commands, zero MCP exposure &
       );
 
       const statePath = resolveGuardStatePath(wsDir, { stateRoot: env.AGY_TICKET_FLOW_STATE_DIR });
+      assert.equal(runGuardCli(["trust", "--on", "--cwd", wsDir], env).status, 0);
+      const guardBeforeBridge = fs.readFileSync(statePath, "utf8");
 
       // 1. _bridge_resolve_config
       const cfgRes = runCliBridge(
@@ -2030,7 +2057,11 @@ describe("Single-Source Node CLI Bridge (_bridge_* commands, zero MCP exposure &
       assert.ok(bBad.json.violations.some((v) => v.path === "src/auth/link-to-secret.ts"));
 
       // Zero guard mutation across all 7 _bridge_* commands
-      assert.equal(fs.existsSync(statePath), false, "_bridge_* commands must NEVER create or mutate guard state");
+      assert.equal(
+        fs.readFileSync(statePath, "utf8"),
+        guardBeforeBridge,
+        "_bridge_* commands must NEVER create or mutate guard state",
+      );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -2941,6 +2972,7 @@ describe("Round-3 Red-Team Auditor regressions (P0-1, P0-2, P0-3, P1-1, P2-1, P2
       );
 
       // 2. Even when trusted=true, `/etc/passwd` and `/tmp/.../evil.md` outside scannedDirs are STILL rejected
+      assert.equal(runGuardCli(["trust", "--on", "--cwd", wsDir], env).status, 0);
       const trustedRender = runCliBridge(
         "_bridge_render_role_skills",
         {
@@ -3092,6 +3124,407 @@ describe("Round-3 Red-Team Auditor regressions (P0-1, P0-2, P0-3, P1-1, P2-1, P2
       assert.equal(wsLower.json.state.minimumHitlSource, "operator");
       assert.equal(wsLower.json.state.sessionGuards["sess-high"].minimumHitl, null);
       assert.equal(wsLower.json.state.sessionGuards["sess-mid"].minimumHitl, "semi-auto");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Post-Review Hardening: PLUGIN_DATA convergence, hook fast-path, and semi-auto force_ask", () => {
+  it("converges state root across Hook/MCP WITH PLUGIN_DATA and CLI/Python WITHOUT PLUGIN_DATA (no Split-Brain)", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-tf-plugindata-"));
+    try {
+      const wsDir = path.join(tmp, "workspace");
+      const agyCfgDir = path.join(tmp, "agy-cfg");
+      const fakePluginDataDir = path.join(tmp, "installed-plugin-data");
+      fs.mkdirSync(wsDir, { recursive: true });
+      fs.mkdirSync(agyCfgDir, { recursive: true });
+      fs.mkdirSync(fakePluginDataDir, { recursive: true });
+
+      // Simulate real installed plugin environment:
+      // - NO AGY_TICKET_FLOW_STATE_DIR override
+      // - Hook & MCP receive PLUGIN_DATA from Antigravity runtime
+      // - Operator local terminal CLI & run_workflow Python process do NOT receive PLUGIN_DATA
+      const baseEnv = { ...process.env, AGY_CONFIG_DIR: agyCfgDir };
+      delete baseEnv.AGY_TICKET_FLOW_STATE_DIR;
+      delete baseEnv.PLUGIN_DATA;
+
+      const envWithPluginData = { ...baseEnv, PLUGIN_DATA: fakePluginDataDir };
+      const envWithoutPluginData = { ...baseEnv };
+
+      const digest = "b".repeat(64);
+      const expectedStateRoot = path.join(agyCfgDir, "ticket-flow-state");
+
+      // 1. Operator CLI (NO PLUGIN_DATA) authorizes workspace trust and grants plan approval
+      const trustCli = runGuardCli(["trust", "--on", "--cwd", wsDir], envWithoutPluginData);
+      assert.equal(trustCli.status, 0);
+      assert.ok(trustCli.json.statePath.startsWith(expectedStateRoot));
+      assert.equal(trustCli.json.state.trustedWorkspace, true);
+
+      const grantCli = runGuardCli(
+        ["grant-approval", "--mission", "m-pd", "--digest", digest, "--cwd", wsDir],
+        envWithoutPluginData,
+      );
+      assert.equal(grantCli.status, 0);
+
+      // 2. MCP server-ro (WITH PLUGIN_DATA) sees the exact same guard state
+      const mcpStatus = await runMcpSession(
+        [
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "flow_guard_status", arguments: { cwd: wsDir } },
+          },
+        ],
+        { serverScript: SERVER_RO, cwd: os.tmpdir(), env: envWithPluginData },
+      );
+      assert.equal(mcpStatus[0].result.isError, false);
+      const statusPayload = JSON.parse(mcpStatus[0].result.content[0].text);
+      assert.equal(statusPayload.statePath, trustCli.json.statePath);
+      assert.equal(statusPayload.state.trustedWorkspace, true);
+      assert.equal(statusPayload.state.planApproval.planDigest, digest);
+
+      // 3. Hook PreToolUse (WITH PLUGIN_DATA) honors trust + consumes CLI approval seamlessly
+      const hookApprove = invokeGuardHook(
+        {
+          hookEventName: "PreToolUse",
+          cwd: wsDir,
+          conversationId: "conv-pd-1",
+          toolCall: {
+            id: "tc-pd-1",
+            name: "run_workflow",
+            args: {
+              ScriptPath: path.join(ROOT, "workflows", "standard.py"),
+              Args: {
+                missionId: "m-pd",
+                trusted: true,
+                hitl: "semi-auto",
+                planApproved: true,
+                approvedPlanDigest: digest,
+              },
+            },
+          },
+        },
+        envWithPluginData,
+      );
+      assert.equal(hookApprove.decision, "allow", `Expected hook WITH PLUGIN_DATA to see CLI grant: ${JSON.stringify(hookApprove)}`);
+
+      // 4. MCP server-ctl (WITH PLUGIN_DATA) tightens read-only; CLI (NO PLUGIN_DATA) unlocks it; Hook (WITH PLUGIN_DATA) sees unlock
+      const roMcp = await runMcpSession(
+        [
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "flow_guard_control", arguments: { action: "tighten_read_only", cwd: wsDir } },
+          },
+        ],
+        { serverScript: SERVER_CTL, cwd: os.tmpdir(), env: envWithPluginData },
+      );
+      assert.equal(roMcp[0].result.isError, false);
+      assert.equal(
+        invokeGuardHook(
+          {
+            hookEventName: "PreToolUse",
+            cwd: wsDir,
+            conversationId: "conv-pd-2",
+            toolCall: { id: "tc-ro-block", name: "edit_file", args: { Path: path.join(wsDir, "a.ts") } },
+          },
+          envWithPluginData,
+        ).decision,
+        "deny",
+      );
+
+      const unlockCli = runGuardCli(["set-read-only", "--off", "--cwd", wsDir], envWithoutPluginData);
+      assert.equal(unlockCli.status, 0);
+      assert.equal(
+        invokeGuardHook(
+          {
+            hookEventName: "PreToolUse",
+            cwd: wsDir,
+            conversationId: "conv-pd-2",
+            toolCall: { id: "tc-ro-allow", name: "edit_file", args: { Path: path.join(wsDir, "a.ts") } },
+          },
+          envWithPluginData,
+        ).decision,
+        "allow",
+      );
+
+      // 5. Python _prelude.py (NO PLUGIN_DATA) writes mission state; MCP server-ctl (WITH PLUGIN_DATA) reads it
+      const pySave = spawnSync(
+        "python3",
+        [
+          "-B",
+          "-c",
+          [
+            "import importlib.util, sys",
+            "spec = importlib.util.spec_from_file_location('_prelude', sys.argv[1])",
+            "mod = importlib.util.module_from_spec(spec)",
+            "spec.loader.exec_module(mod)",
+            "st = mod.create_initial_mission_state('m-pd-py', {'id': 'T-PD', 'goal': 'Cross-process state'}, preset='standard')",
+            "print(mod.save_mission_state(sys.argv[2], 'm-pd-py', st))",
+          ].join("; "),
+          path.join(ROOT, "workflows", "_prelude.py"),
+          wsDir,
+        ],
+        { encoding: "utf8", env: { ...envWithoutPluginData, PYTHONDONTWRITEBYTECODE: "1" } },
+      );
+      assert.equal(pySave.status, 0, pySave.stderr);
+      assert.ok(pySave.stdout.trim().startsWith(expectedStateRoot));
+
+      const mcpMissionLoad = await runMcpSession(
+        [
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "flow_mission_state",
+              arguments: { action: "load", cwd: wsDir, missionId: "m-pd-py" },
+            },
+          },
+        ],
+        { serverScript: SERVER_CTL, cwd: os.tmpdir(), env: envWithPluginData },
+      );
+      assert.equal(mcpMissionLoad[0].result.isError, false);
+      const missionPayload = JSON.parse(mcpMissionLoad[0].result.content[0].text);
+      assert.equal(missionPayload.found, true);
+      assert.equal(missionPayload.state.ticketId, "T-PD");
+
+      // Confirm fakePluginDataDir was never polluted
+      assert.deepEqual(fs.readdirSync(fakePluginDataDir), []);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("takes zero-policy-import fast path for ordinary non-ticket-flow calls while still blocking guard-store tampering fail-closed", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-tf-fastpath-"));
+    try {
+      const wsDir = path.join(tmp, "ws");
+      fs.mkdirSync(wsDir, { recursive: true });
+      const env = makeIsolatedEnv(tmp);
+
+      // Run in a fresh Node process so module load cache starts clean
+      const probeScript = `
+        import assert from "node:assert/strict";
+        import { handleHookPayload, isPolicyModuleLoaded } from ${JSON.stringify(GUARD_HOOK)};
+
+        const ws = ${JSON.stringify(wsDir)};
+        assert.equal(isPolicyModuleLoaded(), false);
+
+        // Ordinary non-ticket-flow calls in clean workspace must NOT load guard-policy.mjs
+        const r1 = await handleHookPayload({ hookEventName: "SessionStart", cwd: ws, conversationId: "c1" });
+        assert.deepEqual(r1, {});
+        const r2 = await handleHookPayload({
+          hookEventName: "PreToolUse",
+          cwd: ws,
+          conversationId: "c1",
+          toolCall: { id: "t1", name: "edit_file", args: { Path: ws + "/src/app.ts" } },
+        });
+        assert.deepEqual(r2, { decision: "allow" });
+        const r3 = await handleHookPayload({
+          hookEventName: "PreToolUse",
+          cwd: ws,
+          conversationId: "c1",
+          toolCall: { id: "t2", name: "run_command", args: { CommandLine: "npm test" } },
+        });
+        assert.deepEqual(r3, { decision: "allow" });
+        const r4 = await handleHookPayload({
+          hookEventName: "PreToolUse",
+          cwd: ws,
+          conversationId: "c1",
+          toolCall: { id: "t3", name: "invoke_subagent", args: { TypeName: "self" } },
+        });
+        assert.deepEqual(r4, { decision: "allow" });
+        const r5 = await handleHookPayload({
+          hookEventName: "PreToolUse",
+          cwd: ws,
+          conversationId: "c1",
+          toolCall: { id: "t4", name: "run_workflow", args: { Script: "log('hello')" } },
+        });
+        assert.deepEqual(r5, { decision: "allow" });
+        const r6 = await handleHookPayload({
+          hookEventName: "PostToolUse",
+          cwd: ws,
+          conversationId: "c1",
+          toolCall: { id: "t4", name: "run_workflow", args: {} },
+        });
+        assert.deepEqual(r6, {});
+        assert.equal(isPolicyModuleLoaded(), false, "Fast path must avoid loading guard-policy.mjs");
+
+        // Touching guard store via shell MUST bypass fast path, load guard-policy.mjs, and DENY
+        const rDeny = await handleHookPayload({
+          hookEventName: "PreToolUse",
+          cwd: ws,
+          conversationId: "c1",
+          toolCall: { id: "t5", name: "run_command", args: { CommandLine: "node ./scripts/ticket-flow-guard.mjs reset" } },
+        });
+        assert.equal(rDeny.decision, "deny");
+        assert.equal(isPolicyModuleLoaded(), true, "Security-sensitive call must load full policy engine");
+      `;
+
+      const res = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+        cwd: ROOT,
+        encoding: "utf8",
+        env,
+      });
+      assert.equal(res.status, 0, `Fast-path probe failed:\n${res.stderr}\n${res.stdout}`);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports optional native force_ask approval for semi-auto while enforcing offline CLI token on strict", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-tf-forceask-"));
+    try {
+      const wsDir = path.join(tmp, "ws");
+      fs.mkdirSync(wsDir, { recursive: true });
+      const env = makeIsolatedEnv(tmp);
+      fs.mkdirSync(env.AGY_CONFIG_DIR, { recursive: true });
+      fs.writeFileSync(
+        path.join(env.AGY_CONFIG_DIR, "ticket-flow.json"),
+        JSON.stringify({ hitl: "semi-auto", hitlApprovalMode: "force_ask" }),
+        "utf8",
+      );
+
+      const {
+        createInitialMissionState,
+        resolveMissionStatePath,
+        saveLocalMissionState,
+      } = await import("../core/mission-state.mjs");
+      const { computePlanDigest } = await import("../core/plan-validator.mjs");
+
+      const plan = {
+        schemaVersion: 1,
+        ticketId: "T-FA",
+        sizing: "M",
+        summary: "Valid standard execution plan for force_ask approval test",
+        tasks: [
+          {
+            key: "t1",
+            title: "Implement feature",
+            agentSlot: "worker",
+            dependsOn: [],
+            worktree: false,
+            writeBoundaries: ["src/**"],
+            readHints: ["src/index.ts"],
+            skills: { mandatory: [], optional: [] },
+            verifyCommands: ["npm test"],
+            expectedOutput: "artifact:task-t1.md",
+          },
+        ],
+      };
+      const digest = computePlanDigest(plan);
+      const statePath = resolveGuardStatePath(wsDir, { stateRoot: env.AGY_TICKET_FLOW_STATE_DIR });
+
+      // Persist a real paused standard mission with a valid plan & matching digest directly via saveLocalMissionState
+      const missionPath = resolveMissionStatePath(wsDir, "m-fa", {
+        stateRoot: env.AGY_TICKET_FLOW_STATE_DIR,
+      });
+      saveLocalMissionState(missionPath, {
+        ...createInitialMissionState({
+          missionId: "m-fa",
+          ticketId: "T-FA",
+          preset: "standard",
+          sizing: "M",
+        }),
+        currentStage: "implement",
+        completedStages: ["intake", "scout", "plan"],
+        plan,
+        awaitingPlanApproval: true,
+        pendingPlanDigest: digest,
+      });
+
+      // 1. Mismatched digest -> DENY (never force_ask for forged digest)
+      const badDigest = invokeGuardHook(
+        {
+          hookEventName: "PreToolUse",
+          cwd: wsDir,
+          conversationId: "conv-fa",
+          toolCall: {
+            id: "tc-fa-bad",
+            name: "run_workflow",
+            args: {
+              ScriptPath: path.join(ROOT, "workflows", "standard.py"),
+              Args: { missionId: "m-fa", planApproved: true, approvedPlanDigest: "d".repeat(64) },
+            },
+          },
+        },
+        env,
+      );
+      assert.equal(badDigest.decision, "deny");
+
+      // 2. strict.py -> ALWAYS DENY (offline CLI digest required on strict even when hitlApprovalMode=force_ask)
+      const strictDenied = invokeGuardHook(
+        {
+          hookEventName: "PreToolUse",
+          cwd: wsDir,
+          conversationId: "conv-fa",
+          toolCall: {
+            id: "tc-fa-strict",
+            name: "run_workflow",
+            args: {
+              ScriptPath: path.join(ROOT, "workflows", "strict.py"),
+              Args: { missionId: "m-fa", hitl: "strict", planApproved: true, approvedPlanDigest: digest },
+            },
+          },
+        },
+        env,
+      );
+      assert.equal(strictDenied.decision, "deny");
+
+      // 3. Valid paused semi-auto standard.py resume -> returns decision="force_ask" and mints single-use workflow token
+      const forceAskRes = invokeGuardHook(
+        {
+          hookEventName: "PreToolUse",
+          cwd: wsDir,
+          conversationId: "conv-fa",
+          toolCall: {
+            id: "tc-fa-ok",
+            name: "run_workflow",
+            args: {
+              ScriptPath: path.join(ROOT, "workflows", "standard.py"),
+              Args: { missionId: "m-fa", planApproved: true, approvedPlanDigest: digest },
+            },
+          },
+        },
+        env,
+      );
+      assert.equal(forceAskRes.decision, "force_ask");
+      assert.ok(forceAskRes.reason.includes("m-fa"));
+
+      const persisted = loadGuardState(statePath);
+      assert.equal(persisted.planApproval.missionId, "m-fa");
+      assert.equal(persisted.planApproval.planDigest, digest);
+      assert.equal(persisted.planApproval.consumed, true);
+      assert.equal(persisted.planApproval.workflowConsumed, false);
+      assert.equal(persisted.planApproval.approvalSource, "force_ask");
+
+      // 4. Attaching a new ticket override -> DENY
+      const newTicketDenied = invokeGuardHook(
+        {
+          hookEventName: "PreToolUse",
+          cwd: wsDir,
+          conversationId: "conv-fa",
+          toolCall: {
+            id: "tc-fa-newticket",
+            name: "run_workflow",
+            args: {
+              ScriptPath: path.join(ROOT, "workflows", "standard.py"),
+              Args: {
+                missionId: "m-fa",
+                ticket: "Injected replacement ticket",
+                planApproved: true,
+                approvedPlanDigest: digest,
+              },
+            },
+          },
+        },
+        env,
+      );
+      assert.equal(newTicketDenied.decision, "deny");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

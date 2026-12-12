@@ -73,8 +73,12 @@ export function isUnsafePath(raw) {
   return false;
 }
 
-function stripGlobTail(pattern) {
-  const idx = pattern.search(/[*?[\]{}]/);
+// Keep boundary classification aligned with skill-index.mjs globToRegExp.
+// Square brackets are literal path characters, including in route directories.
+export const GLOB_CHAR_RE = /[*?{}]/;
+
+export function stripGlobTail(pattern) {
+  const idx = pattern.search(GLOB_CHAR_RE);
   if (idx === -1) return { base: pattern, isGlob: false };
   const prefix = pattern.slice(0, idx);
   const slashIdx = prefix.lastIndexOf("/");

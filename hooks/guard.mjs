@@ -1,36 +1,152 @@
 #!/usr/bin/env node
 // Antigravity lifecycle hook handler for agy-ticket-flow.
 // Strictly emits camelCase protojson matching Antigravity's hook schemas.
-// Enforces fail-closed workspace-scoped guardrails across main sessions, subagents, and workflows.
+// Uses a lightweight shared matcher (`../core/guard-store-matcher.mjs`) for a
+// zero-policy-import fast path on ordinary non-ticket-flow calls when no guard
+// state file exists, and lazy-loads `../core/guard-policy.mjs` whenever state
+// exists or any ticket-flow / guard-integrity surface is touched (fail-closed).
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  evaluatePreToolUse,
-  loadGuardState,
-  releaseWriteLock,
+  commandMayReferenceGuardStore,
+  expandHomePath,
+  extractWorkflowArgs,
+  getAntigravityConfigDir,
+  getTicketFlowStateRoot,
+  isProtectedStateWriteTarget,
+  isTicketFlowWorkflowCall,
+  parseMcpToolCall,
   resolveGuardStatePath,
-  saveGuardState,
-} from "../core/guard-policy.mjs";
+  safeRealpath,
+} from "../core/guard-store-matcher.mjs";
 
-export function handleHookPayload(payload, options = {}) {
+const HOOK_FILE = fileURLToPath(import.meta.url);
+const PLUGIN_ROOT = path.resolve(path.dirname(HOOK_FILE), "..");
+
+let cachedPolicyModule = null;
+
+async function loadPolicyModule() {
+  if (!cachedPolicyModule) {
+    cachedPolicyModule = await import("../core/guard-policy.mjs");
+  }
+  return cachedPolicyModule;
+}
+
+export function isPolicyModuleLoaded() {
+  return cachedPolicyModule !== null;
+}
+
+function canTakePreToolFastPath(payload, cwd, statePath, stateRoot, options = {}) {
+  if (fs.existsSync(statePath)) return false;
+
+  const toolName = String(payload?.toolCall?.name ?? "").trim();
+  const args =
+    payload?.toolCall?.args && typeof payload.toolCall.args === "object"
+      ? payload.toolCall.args
+      : {};
+
+  if (toolName === "edit_file" || toolName === "write_file") {
+    const rawTarget = String(args.Path ?? args.path ?? args.TargetFile ?? "").trim();
+    if (!rawTarget) return false;
+    const expandedTarget = expandHomePath(rawTarget);
+    const absTarget = path.isAbsolute(expandedTarget)
+      ? path.resolve(expandedTarget)
+      : path.resolve(cwd, expandedTarget);
+    const userConfigPath = options.userConfigPath
+      ? path.resolve(expandHomePath(options.userConfigPath))
+      : path.join(getAntigravityConfigDir(), "ticket-flow.json");
+    if (isProtectedStateWriteTarget(absTarget, stateRoot, options.stateFile, userConfigPath)) {
+      return false;
+    }
+    return true;
+  }
+
+  if (toolName === "run_command") {
+    const cmd = String(args.CommandLine ?? args.command ?? "");
+    return !commandMayReferenceGuardStore(cmd, stateRoot, options.stateFile, {
+      cwd,
+      userConfigPath: options.userConfigPath,
+    });
+  }
+
+  const mcpCall = parseMcpToolCall(toolName, args);
+  if (mcpCall) {
+    if (mcpCall.isPluginServer || mcpCall.isPluginMcp || mcpCall.serverMismatch) return false;
+    if (mcpCall.mcpTool.startsWith("flow_")) return false;
+    return true;
+  }
+
+  if (toolName === "invoke_subagent") {
+    const typeName = String(args.TypeName ?? args.typeName ?? args.type ?? "").trim();
+    if (!typeName || typeName.startsWith("ticket-flow-")) return false;
+    const hasUpperCwd = args.Cwd !== undefined && args.Cwd !== null && args.Cwd !== "";
+    const hasLowerCwd = args.cwd !== undefined && args.cwd !== null && args.cwd !== "";
+    if (hasUpperCwd || hasLowerCwd) {
+      if (
+        (hasUpperCwd && typeof args.Cwd !== "string") ||
+        (hasLowerCwd && typeof args.cwd !== "string")
+      ) {
+        return false;
+      }
+      const rawUpper = typeof args.Cwd === "string" ? args.Cwd.trim() : "";
+      const rawLower = typeof args.cwd === "string" ? args.cwd.trim() : "";
+      if (rawUpper && rawLower) {
+        const resUpper = safeRealpath(path.resolve(cwd, expandHomePath(rawUpper)));
+        const resLower = safeRealpath(path.resolve(cwd, expandHomePath(rawLower)));
+        if (resUpper !== resLower) return false;
+      }
+      const rawSubCwd = rawUpper || rawLower;
+      if (rawSubCwd) {
+        const resolvedSubCwd = path.resolve(cwd, expandHomePath(rawSubCwd));
+        if (safeRealpath(resolvedSubCwd) !== safeRealpath(cwd)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  if (toolName === "run_workflow") {
+    const hasUpperArgs =
+      args.Args && typeof args.Args === "object" && !Array.isArray(args.Args);
+    const hasLowerArgs =
+      args.args && typeof args.args === "object" && !Array.isArray(args.args);
+    if (hasUpperArgs && hasLowerArgs) return false;
+
+    const wfArgs = extractWorkflowArgs(args);
+    // Always escalate when `Args.cwd` is supplied so full policy can inspect target workspace guard state.
+    if (Object.prototype.hasOwnProperty.call(wfArgs, "cwd")) return false;
+
+    const pkgRoot = options.packageRoot ? path.resolve(options.packageRoot) : PLUGIN_ROOT;
+    if (isTicketFlowWorkflowCall(args, cwd, pkgRoot, { failClosedOnError: true })) {
+      return false;
+    }
+
+    return true;
+  }
+
+  return false;
+}
+
+export async function handleHookPayload(payload, options = {}) {
   const eventName = String(payload?.hookEventName ?? "").trim();
   const cwd =
     payload?.cwd ||
     (Array.isArray(payload?.workspacePaths) && payload.workspacePaths[0]) ||
     process.cwd();
 
-  const statePath = resolveGuardStatePath(cwd, {
-    stateFile: options.stateFile,
-    stateRoot: options.stateRoot,
-  });
+  const stateRoot = getTicketFlowStateRoot(options);
+  const statePath = resolveGuardStatePath({ ...options, cwd });
 
   if (eventName === "SessionStart") {
+    if (!fs.existsSync(statePath)) {
+      // Zero-footprint, zero-policy-import fast path for ordinary workspaces
+      return {};
+    }
     try {
-      // Zero-footprint SessionStart: do NOT create guard state files or persist default
-      // minimumHitl for ordinary workspaces. Only validate any existing state file in place,
-      // leaving corrupted files untouched so subsequent PreToolUse calls fail closed.
+      const { loadGuardState } = await loadPolicyModule();
       loadGuardState(statePath);
     } catch {
       // Never overwrite corrupted guard state or crash SessionStart; PreToolUse fails closed.
@@ -38,7 +154,114 @@ export function handleHookPayload(payload, options = {}) {
     return {};
   }
 
+  if (eventName === "PostToolUse") {
+    const toolName = String(payload?.toolCall?.name ?? "").trim();
+    const toolCallId = String(payload?.toolCall?.id ?? "").trim();
+    const args =
+      payload?.toolCall?.args && typeof payload.toolCall.args === "object"
+        ? payload.toolCall.args
+        : {};
+
+    if (toolName !== "invoke_subagent" && toolName !== "run_workflow") {
+      return {};
+    }
+
+    const candidateStatePaths = [statePath];
+    if (toolName === "invoke_subagent") {
+      if (!toolCallId) return {};
+      const rawSubCwd =
+        typeof args.Cwd === "string" && args.Cwd.trim()
+          ? args.Cwd.trim()
+          : typeof args.cwd === "string" && args.cwd.trim()
+            ? args.cwd.trim()
+            : "";
+      if (rawSubCwd) {
+        const resolvedSubCwd = path.resolve(cwd, expandHomePath(rawSubCwd));
+        if (safeRealpath(resolvedSubCwd) !== safeRealpath(cwd)) {
+          const targetPath = resolveGuardStatePath(
+            resolvedSubCwd,
+            options.stateRoot ? { stateRoot: options.stateRoot } : {},
+          );
+          if (targetPath !== statePath) {
+            candidateStatePaths.push(targetPath);
+          }
+        }
+      }
+    }
+
+    const existingStatePaths = candidateStatePaths.filter((p) => fs.existsSync(p));
+    if (existingStatePaths.length === 0) {
+      return {};
+    }
+
+    try {
+      const {
+        isAsyncBackgroundSubagentResponse,
+        loadGuardState,
+        releaseWriteLock,
+        saveGuardState,
+      } = await loadPolicyModule();
+
+      if (toolName === "invoke_subagent" && isAsyncBackgroundSubagentResponse(payload)) {
+        // Subagent was launched asynchronously in the background; keep RT-06 write lock until TTL/unlock.
+        return {};
+      }
+
+      for (const curPath of existingStatePaths) {
+        try {
+          const state = loadGuardState(curPath);
+          let next = state;
+          let dirty = false;
+
+          if (toolCallId) {
+            const prevLockCount = Array.isArray(next.activeLocks) ? next.activeLocks.length : 0;
+            const hadMatch =
+              Array.isArray(next.activeLocks) &&
+              next.activeLocks.some((lock) => lock?.lockId === toolCallId);
+            next = releaseWriteLock(next, toolCallId);
+            if (hadMatch || next.activeLocks.length !== prevLockCount) {
+              dirty = true;
+            }
+          }
+
+          if (toolName === "run_workflow" && curPath === statePath) {
+            const pa = next.planApproval;
+            if (pa && typeof pa === "object" && pa.approvalSource === "force_ask") {
+              const expired =
+                typeof pa.expiresAt !== "number" ||
+                !Number.isFinite(pa.expiresAt) ||
+                Date.now() > pa.expiresAt;
+              const matchesCall = !pa.toolCallId || (toolCallId && pa.toolCallId === toolCallId);
+              if (matchesCall || pa.workflowConsumed === true || expired) {
+                next = {
+                  ...next,
+                  planApproval: null,
+                };
+                dirty = true;
+              }
+            }
+          }
+
+          if (dirty) {
+            saveGuardState(curPath, next);
+          }
+        } catch {
+          // Best-effort per-path cleanup on PostToolUse; never clear readOnly/activeWriteBoundaries or overwrite corrupted state.
+        }
+      }
+    } catch {
+      // Best-effort lock/token cleanup on PostToolUse.
+    }
+    return {};
+  }
+
   if (eventName === "PreToolUse") {
+    if (canTakePreToolFastPath(payload, cwd, statePath, stateRoot, options)) {
+      return { decision: "allow" };
+    }
+
+    const { evaluatePreToolUse, loadGuardState, saveGuardState } = await loadPolicyModule();
+
     let state;
     try {
       state = loadGuardState(statePath);
@@ -78,37 +301,30 @@ export function handleHookPayload(payload, options = {}) {
       }
     }
 
+    if (Array.isArray(evaluated._extraStateWrites)) {
+      for (const writeSpec of evaluated._extraStateWrites) {
+        if (!writeSpec?.statePath || !writeSpec?.state) continue;
+        try {
+          saveGuardState(writeSpec.statePath, writeSpec.state);
+        } catch {
+          return {
+            decision: "deny",
+            reason:
+              "ticket-flow guard failed to persist target workspace guard state transition (fail-closed).",
+          };
+        }
+      }
+    }
+
     const out = { decision: evaluated.decision || "allow" };
     if (evaluated.reason) out.reason = evaluated.reason;
     return out;
   }
 
-  if (eventName === "PostToolUse") {
-    const toolName = String(payload?.toolCall?.name ?? "").trim();
-    const toolCallId = String(payload?.toolCall?.id ?? "").trim();
-
-    if ((toolName === "invoke_subagent" || toolName === "run_workflow") && toolCallId) {
-      try {
-        const state = loadGuardState(statePath);
-        const prevLockCount = Array.isArray(state.activeLocks) ? state.activeLocks.length : 0;
-        const hadMatch =
-          Array.isArray(state.activeLocks) &&
-          state.activeLocks.some((lock) => lock?.lockId === toolCallId);
-        const next = releaseWriteLock(state, toolCallId);
-        if (hadMatch || next.activeLocks.length !== prevLockCount) {
-          saveGuardState(statePath, next);
-        }
-      } catch {
-        // Best-effort lock cleanup on PostToolUse; never clear readOnly/activeWriteBoundaries or overwrite corrupted state.
-      }
-    }
-    return {};
-  }
-
   return {};
 }
 
-function main() {
+async function main() {
   let raw = "";
   try {
     raw = fs.readFileSync(0, "utf8").trim();
@@ -151,7 +367,7 @@ function main() {
   }
 
   try {
-    const response = handleHookPayload(payload);
+    const response = await handleHookPayload(payload);
     process.stdout.write(`${JSON.stringify(response)}\n`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -166,7 +382,7 @@ function main() {
 
 const isMain =
   Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  path.resolve(process.argv[1]) === path.resolve(HOOK_FILE);
 if (isMain) {
   main();
 }

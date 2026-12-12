@@ -4,8 +4,10 @@
 // and HTTP-header-framed (Content-Length / Content-Type) JSON-RPC messages.
 // Supports mode split: "all" (legacy combined), "ro" (11 read-only tools), "ctl" (2 control tools).
 
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   applyArbiterResolutions,
   buildCrossExamBrief,
@@ -16,6 +18,7 @@ import {
 } from "../core/arbiter.mjs";
 import { formatConfigSummary, getPackageRoot, resolveFlowConfig } from "../core/config.mjs";
 import {
+  getEffectiveGuardForSession,
   isValidSessionHandshake,
   loadGuardState,
   resolveGuardStatePath,
@@ -58,14 +61,15 @@ export const TOOL_DEFINITIONS_RO = [
   {
     name: "flow_resolve_config",
     description:
-      "Resolves the 4-layer agy-ticket-flow configuration (package defaults < ~/.gemini/config/ticket-flow.json < <cwd>/.agents/ticket-flow.json < overrides) with Antigravity model tiers and fail-closed trust/HITL-floor enforcement (zero LLM tokens).",
+      "Resolves the 4-layer agy-ticket-flow configuration (package defaults < ~/.gemini/config/ticket-flow.json < <cwd>/.agents/ticket-flow.json < overrides) with Antigravity model tiers, preset-coupled effective HITL/approvalMode resolution (strict preset -> hitl='strict', hitlApprovalMode='cli-token'), and fail-closed trust/HITL-floor enforcement (zero LLM tokens).",
     inputSchema: {
       type: "object",
       properties: {
         cwd: { type: "string", description: "Target workspace directory path." },
         trusted: {
           type: "boolean",
-          description: "Whether project-local config/commands are trusted (default false, fail-closed).",
+          description:
+            "Whether project-local config/commands are trusted. Omit to automatically inherit operator 'trust --on' status (fail-closed false if untrusted); pass false to force untrusted; true fails closed unless operator trust --on is active.",
         },
         preset: { type: "string", enum: ["fast", "standard", "strict"] },
         hitl: { type: "string", enum: ["strict", "semi-auto", "auto"] },
@@ -140,6 +144,7 @@ export const TOOL_DEFINITIONS_RO = [
         },
         roundsExecuted: { type: "integer", minimum: 0 },
         errorDetail: { type: "string" },
+        verdictConflicts: { type: "array", items: { type: "object" } },
       },
     },
   },
@@ -300,11 +305,243 @@ function isToolAllowedInMode(toolName, mode = "all") {
   return RO_TOOL_NAMES.has(toolName) || CTL_TOOL_NAMES.has(toolName);
 }
 
+const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+const ALLOWED_MCP_SAVE_MUTABLE_FIELDS = new Set([
+  "currentStage",
+  "completedStages",
+  "fixRound",
+  "openFindingIds",
+  "resolvedFindingIds",
+  "nextReadyAction",
+  "updatedAt",
+]);
+
+const ALLOWED_MCP_MUTABLE_STAGES = new Set(["intake", "scout"]);
+
+const ALLOWED_MANUAL_CURRENT_STAGES = new Set(["intake", "scout", "plan", "blocked"]);
+
+const MAX_MANUAL_FIX_ROUND = 10;
+
+const PROTECTED_COMPLETED_STAGES = new Set([
+  "plan",
+  "plan_redteam",
+  "implement",
+  "integrate",
+  "gate",
+  "review_redteam",
+  "arbiter",
+  "fix",
+  "deliver",
+  "blocked",
+]);
+
+const FROZEN_MISSION_OBJECT_FIELDS = [
+  "plan",
+  "fastScope",
+  "ticket",
+  "patchManifest",
+  "contextRef",
+  "contextSummary",
+  "planRef",
+  "diffRef",
+  "matchedSkillsByRole",
+  "skillCatalogSummary",
+  "affectedFiles",
+  "pendingConflictFiles",
+  "usedParallelBranches",
+  "integratorRanAfterParallel",
+  "arbiterExecuted",
+  "requiredHitl",
+  "requiredApprovalMode",
+  "approvalMode",
+];
+
+const VALID_INIT_PRESETS = new Set(["fast", "standard", "strict"]);
+const VALID_INIT_SIZINGS = new Set(["S", "M", "L"]);
+
+function hasOwn(obj, key) {
+  return obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function getOwn(obj, key) {
+  return hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+function assertNoForbiddenKeys(value, contextPath = "state", seen = new Set()) {
+  if (value === null || typeof value !== "object") {
+    return;
+  }
+  if (seen.has(value)) {
+    return;
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertNoForbiddenKeys(value[i], `${contextPath}[${i}]`, seen);
+    }
+    for (const key of Object.getOwnPropertyNames(value)) {
+      if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+        throw new Error(
+          `flow_mission_state rejected forbidden key '${key}' at '${contextPath}' (fail-closed).`,
+        );
+      }
+    }
+    return;
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+      throw new Error(
+        `flow_mission_state rejected forbidden key '${key}' at '${contextPath}' (fail-closed).`,
+      );
+    }
+    assertNoForbiddenKeys(value[key], `${contextPath}.${key}`, seen);
+  }
+}
+
+function isPlainObject(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function missionPathExists(statePath) {
+  if (fs.existsSync(statePath)) return true;
+  try {
+    fs.lstatSync(statePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function extractProtectedStages(stages) {
+  const out = new Set();
+  if (!Array.isArray(stages)) return out;
+  for (const stage of stages) {
+    if (
+      typeof stage === "string" &&
+      (PROTECTED_COMPLETED_STAGES.has(stage) || !ALLOWED_MCP_MUTABLE_STAGES.has(stage))
+    ) {
+      out.add(stage);
+    }
+  }
+  return out;
+}
+
+function hasNonEmptyString(obj, key) {
+  const val = getOwn(obj, key);
+  return typeof val === "string" && val.trim().length > 0;
+}
+
+function hasNonEmptyArray(obj, key) {
+  const val = getOwn(obj, key);
+  return Array.isArray(val) && val.length > 0;
+}
+
+function hasNonEmptyObject(obj, key) {
+  const val = getOwn(obj, key);
+  return isPlainObject(val) && Object.keys(val).length > 0;
+}
+
+export function isWorkflowManagedMission(existing) {
+  if (!isPlainObject(existing)) {
+    return false;
+  }
+
+  for (const field of ["plan", "fastScope", "ticket"]) {
+    const val = getOwn(existing, field);
+    if (val !== undefined && val !== null) {
+      return true;
+    }
+  }
+
+  if (getOwn(existing, "awaitingPlanApproval") === true) return true;
+  if (getOwn(existing, "planApproved") === true) return true;
+  if (hasNonEmptyString(existing, "pendingPlanDigest")) return true;
+  if (hasNonEmptyString(existing, "approvedPlanDigest")) return true;
+  if (hasNonEmptyString(existing, "requiredHitl")) return true;
+  if (hasNonEmptyString(existing, "requiredApprovalMode")) return true;
+  if (hasNonEmptyString(existing, "approvalMode")) return true;
+
+  for (const field of [
+    "contextRef",
+    "contextSummary",
+    "planRef",
+    "diffRef",
+    "skillCatalogSummary",
+  ]) {
+    if (hasNonEmptyString(existing, field)) {
+      return true;
+    }
+  }
+
+  // Python workflows/_prelude.py always writes patchManifest (even as []);
+  // also recognize non-empty workflow collections & role skill maps.
+  if (hasOwn(existing, "patchManifest")) return true;
+  if (hasNonEmptyArray(existing, "pendingConflictFiles")) return true;
+  if (hasNonEmptyArray(existing, "affectedFiles")) return true;
+  if (hasNonEmptyObject(existing, "matchedSkillsByRole")) return true;
+
+  if (getOwn(existing, "usedParallelBranches") === true) return true;
+  if (getOwn(existing, "integratorRanAfterParallel") === true) return true;
+  if (getOwn(existing, "arbiterExecuted") === true) return true;
+
+  if (extractProtectedStages(getOwn(existing, "completedStages")).size > 0) {
+    return true;
+  }
+
+  const existingReceipts = getOwn(existing, "taskReceipts");
+  if (isPlainObject(existingReceipts)) {
+    for (const key of Object.keys(existingReceipts)) {
+      if (!ALLOWED_MCP_MUTABLE_STAGES.has(key)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 function requireCwd(args, toolName) {
-  if (typeof args?.cwd !== "string" || !args.cwd.trim()) {
+  if (typeof args?.cwd !== "string" || !args.cwd.trim() || args.cwd.includes("\0")) {
     throw new Error(`${toolName} requires an explicit non-empty 'cwd' string.`);
   }
   return path.resolve(args.cwd.trim());
+}
+
+export function assertTrustedWorkspace(cwd, requestedTrusted, callerName = "ticket-flow") {
+  if (requestedTrusted === false) {
+    return false;
+  }
+  if (requestedTrusted === undefined) {
+    if (typeof cwd !== "string" || !cwd.trim() || cwd.includes("\0")) {
+      return false;
+    }
+    const resolvedCwd = path.resolve(cwd.trim());
+    const guardState = loadGuardState(resolveGuardStatePath(resolvedCwd));
+    return guardState.trustedWorkspace === true;
+  }
+  if (requestedTrusted !== true) {
+    return false;
+  }
+  const caller =
+    typeof callerName === "string" && callerName.trim() ? callerName.trim() : "ticket-flow";
+  if (typeof cwd !== "string" || !cwd.trim() || cwd.includes("\0")) {
+    throw new Error(
+      `${caller}: trusted=true requires a non-empty 'cwd' and explicit operator workspace trust via 'ticket-flow-guard.mjs trust --on --cwd <ws>' (fail-closed RT-05).`,
+    );
+  }
+  const resolvedCwd = path.resolve(cwd.trim());
+  const guardState = loadGuardState(resolveGuardStatePath(resolvedCwd));
+  if (guardState.trustedWorkspace !== true) {
+    throw new Error(
+      `${caller}: trusted=true requires explicit operator workspace trust via 'ticket-flow-guard.mjs trust --on --cwd <ws>' (fail-closed RT-05).`,
+    );
+  }
+  return true;
 }
 
 export async function dispatchToolCall(name, args = {}, options = {}) {
@@ -318,7 +555,7 @@ export async function dispatchToolCall(name, args = {}, options = {}) {
   switch (name) {
     case "flow_resolve_config": {
       const cwd = requireCwd(args, "flow_resolve_config");
-      const trusted = args.trusted === true;
+      const trusted = assertTrustedWorkspace(cwd, args.trusted, "flow_resolve_config");
       const overrides = {};
       if (args.preset !== undefined) overrides.preset = args.preset;
       if (args.hitl !== undefined) overrides.hitl = args.hitl;
@@ -344,7 +581,7 @@ export async function dispatchToolCall(name, args = {}, options = {}) {
 
     case "flow_match_skills": {
       const cwd = requireCwd(args, "flow_match_skills");
-      const trusted = args.trusted === true;
+      const trusted = assertTrustedWorkspace(cwd, args.trusted, "flow_match_skills");
       const config = resolveFlowConfig(cwd, trusted, undefined, { packageRoot });
       const catalog = scanSkillCatalog(cwd, config, { packageRoot });
       const matchResult = matchSkillsForTicket(catalog, {
@@ -381,7 +618,7 @@ export async function dispatchToolCall(name, args = {}, options = {}) {
 
     case "flow_validate_plan": {
       const cwd = requireCwd(args, "flow_validate_plan");
-      const trusted = args.trusted === true;
+      const trusted = assertTrustedWorkspace(cwd, args.trusted, "flow_validate_plan");
       const config = resolveFlowConfig(cwd, trusted, undefined, { packageRoot });
       const catalog =
         args.validateSkillsAgainstCatalog === false
@@ -408,6 +645,10 @@ export async function dispatchToolCall(name, args = {}, options = {}) {
 
       const activeP0 = applied ? applied.p0 : merged.p0;
       const activeP1 = applied ? applied.p1 : merged.p1;
+      const effectiveVerdictConflicts = Array.isArray(args.verdictConflicts)
+        ? args.verdictConflicts
+        : merged.verdictConflicts;
+      const hasVerdictConflict = effectiveVerdictConflicts.length > 0 && activeP0.length === 0;
 
       let residualRiskMemo = null;
       let residualRiskMarkdown = "";
@@ -420,6 +661,7 @@ export async function dispatchToolCall(name, args = {}, options = {}) {
           unresolvedP0s: activeP0,
           unresolvedP1s: activeP1,
           errorDetail: args.errorDetail,
+          verdictConflicts: effectiveVerdictConflicts,
         });
         residualRiskMarkdown = formatResidualRiskMarkdown(residualRiskMemo);
       }
@@ -429,8 +671,10 @@ export async function dispatchToolCall(name, args = {}, options = {}) {
         disputes,
         crossExamBrief,
         applied,
+        rejectedFindings: merged.rejectedFindings,
+        verdictConflicts: merged.verdictConflicts,
         needsFix: activeP0.length > 0,
-        needsHumanEscalation: Boolean(applied?.needsHumanEscalation),
+        needsHumanEscalation: Boolean(applied?.needsHumanEscalation) || hasVerdictConflict,
         residualRiskMemo,
         residualRiskMarkdown,
       };
@@ -455,19 +699,90 @@ export async function dispatchToolCall(name, args = {}, options = {}) {
 
     case "flow_mission_state": {
       const cwd = requireCwd(args, "flow_mission_state");
-      const statePath = resolveMissionStatePath(cwd, args.missionId);
-      if (args.action === "init") {
+      const rawMissionId = getOwn(args, "missionId");
+      if (typeof rawMissionId !== "string" || rawMissionId !== rawMissionId.trim()) {
+        throw new Error(
+          `Invalid missionId '${String(rawMissionId)}'; must be a trimmed string matching SAFE_MISSION_ID_RE (fail-closed).`,
+        );
+      }
+      const missionId = rawMissionId;
+      const action = getOwn(args, "action");
+      const statePath = resolveMissionStatePath(cwd, missionId);
+
+      if (action === "init" || action === "save") {
+        const guardState = loadGuardState(resolveGuardStatePath(cwd));
+        const effectiveGuard = getEffectiveGuardForSession(guardState, "");
+        if (guardState.readOnly === true || effectiveGuard.readOnly === true) {
+          throw new Error(
+            `flow_mission_state(${action}) is forbidden while workspace or session readOnly mode is active (fail-closed).`,
+          );
+        }
+      }
+
+      if (action === "init") {
+        assertNoForbiddenKeys(args, "arguments");
+        if (missionPathExists(statePath) || loadLocalMissionState(statePath) !== null) {
+          throw new Error(
+            `Mission '${missionId}' already exists; flow_mission_state(action='init') cannot overwrite an existing mission (fail-closed).`,
+          );
+        }
+
+        let preset = "standard";
+        if (hasOwn(args, "preset") && args.preset !== undefined) {
+          if (typeof args.preset !== "string" || !VALID_INIT_PRESETS.has(args.preset)) {
+            throw new Error(
+              `flow_mission_state(action='init') received invalid 'preset' (${JSON.stringify(args.preset)}); expected 'fast', 'standard', or 'strict' (fail-closed).`,
+            );
+          }
+          preset = args.preset;
+        }
+
+        let sizing = "M";
+        if (hasOwn(args, "sizing") && args.sizing !== undefined) {
+          if (typeof args.sizing !== "string" || !VALID_INIT_SIZINGS.has(args.sizing)) {
+            throw new Error(
+              `flow_mission_state(action='init') received invalid 'sizing' (${JSON.stringify(args.sizing)}); expected 'S', 'M', or 'L' (fail-closed).`,
+            );
+          }
+          sizing = args.sizing;
+        }
+
+        let ticketId = missionId;
+        if (hasOwn(args, "ticketId") && args.ticketId !== undefined) {
+          if (typeof args.ticketId !== "string" || !args.ticketId.trim() || args.ticketId.includes("\0")) {
+            throw new Error(
+              "flow_mission_state(action='init') received invalid 'ticketId'; expected a non-empty string (fail-closed).",
+            );
+          }
+          ticketId = args.ticketId.trim();
+        }
+
+        let ticketRef = "inline";
+        if (hasOwn(args, "ticketRef") && args.ticketRef !== undefined) {
+          if (typeof args.ticketRef !== "string" || !args.ticketRef.trim() || args.ticketRef.includes("\0")) {
+            throw new Error(
+              "flow_mission_state(action='init') received invalid 'ticketRef'; expected a non-empty string (fail-closed).",
+            );
+          }
+          ticketRef = args.ticketRef.trim();
+        }
+
         const state = createInitialMissionState({
-          missionId: args.missionId,
-          ticketId: args.ticketId || args.missionId,
-          preset: args.preset || "standard",
-          sizing: args.sizing || "M",
-          ticketRef: args.ticketRef || "inline",
+          missionId,
+          ticketId,
+          preset,
+          sizing,
+          ticketRef,
         });
+        if (!isValidMissionFlowState(state)) {
+          throw new Error(
+            "flow_mission_state(action='init') produced an invalid MissionFlowState (fail-closed).",
+          );
+        }
         saveLocalMissionState(statePath, state);
         return { statePath, state, summary: formatMissionSummary(state) };
       }
-      if (args.action === "load") {
+      if (action === "load") {
         const state = loadLocalMissionState(statePath);
         return {
           statePath,
@@ -476,38 +791,261 @@ export async function dispatchToolCall(name, args = {}, options = {}) {
           summary: state ? formatMissionSummary(state) : "",
         };
       }
-      if (args.action === "save") {
-        if (!isValidMissionFlowState(args.state)) {
+      if (action === "save") {
+        const incomingState = getOwn(args, "state");
+        if (!isPlainObject(incomingState)) {
           throw new Error(
             "flow_mission_state(action='save') requires a valid MissionFlowState 'state' object.",
           );
         }
+        assertNoForbiddenKeys(incomingState, "state");
+        assertNoForbiddenKeys(args, "arguments");
+        if (!isValidMissionFlowState(incomingState)) {
+          throw new Error(
+            "flow_mission_state(action='save') requires a valid MissionFlowState 'state' object.",
+          );
+        }
+        const pathExists = missionPathExists(statePath);
         const existing = loadLocalMissionState(statePath);
-        const previouslyApproved = existing?.planApproved === true;
-        if (args.state.planApproved === true && !previouslyApproved) {
+        if (pathExists && existing === null) {
+          throw new Error(
+            `Mission '${missionId}' state file is corrupted or invalid; flow_mission_state(action='save') refuses to overwrite it (fail-closed).`,
+          );
+        }
+        const incomingPlanApproved = getOwn(incomingState, "planApproved");
+        const existingPlanApproved = getOwn(existing, "planApproved");
+        const previouslyApproved = existingPlanApproved === true;
+        if (incomingPlanApproved === true && !previouslyApproved) {
           throw new Error(
             "flow_mission_state(action='save') cannot set planApproved=true directly; plan approval must come from a verified operator guard grant (fail-closed).",
           );
         }
+        const incomingApprovedDigest = getOwn(incomingState, "approvedPlanDigest");
+        const existingApprovedDigest = getOwn(existing, "approvedPlanDigest");
         if (
-          args.state.planApproved === true &&
+          incomingPlanApproved === true &&
           previouslyApproved &&
-          existing?.approvedPlanDigest &&
-          args.state.approvedPlanDigest !== existing.approvedPlanDigest
+          existingApprovedDigest &&
+          incomingApprovedDigest !== existingApprovedDigest
         ) {
           throw new Error(
             "flow_mission_state(action='save') cannot alter approvedPlanDigest on an already-approved mission state (fail-closed).",
           );
         }
-        saveLocalMissionState(statePath, args.state);
-        return { statePath, saved: true, summary: formatMissionSummary(args.state) };
+        if (!existing) {
+          throw new Error(
+            `Mission '${missionId}' does not exist; call flow_mission_state(action='init') first before saving updates (fail-closed).`,
+          );
+        }
+        if (
+          hasOwn(incomingState, "schemaVersion") !== hasOwn(existing, "schemaVersion") ||
+          getOwn(incomingState, "schemaVersion") !== getOwn(existing, "schemaVersion")
+        ) {
+          throw new Error(
+            `flow_mission_state(action='save') cannot modify or remove 'schemaVersion' on existing mission '${missionId}' (fail-closed).`,
+          );
+        }
+        const hasIncomingMissionId = hasOwn(incomingState, "missionId");
+        const incomingMissionId = getOwn(incomingState, "missionId");
+        const hasExistingMissionId = hasOwn(existing, "missionId");
+        const existingMissionId = getOwn(existing, "missionId");
+        if (
+          hasIncomingMissionId &&
+          (typeof incomingMissionId !== "string" || incomingMissionId !== missionId)
+        ) {
+          throw new Error(
+            `flow_mission_state(action='save') cannot save mismatched state.missionId '${String(incomingMissionId)}' into mission '${missionId}' (fail-closed).`,
+          );
+        }
+        if (hasExistingMissionId !== hasIncomingMissionId || incomingMissionId !== existingMissionId) {
+          throw new Error(
+            `flow_mission_state(action='save') cannot modify or remove 'missionId' on existing mission '${missionId}' (fail-closed).`,
+          );
+        }
+        if (
+          hasOwn(incomingState, "preset") !== hasOwn(existing, "preset") ||
+          getOwn(incomingState, "preset") !== getOwn(existing, "preset")
+        ) {
+          throw new Error(
+            `flow_mission_state(action='save') cannot change mission preset from '${String(getOwn(existing, "preset"))}' to '${String(getOwn(incomingState, "preset"))}' (fail-closed).`,
+          );
+        }
+        for (const identityField of ["ticketId", "ticketRef", "sizing"]) {
+          if (
+            hasOwn(incomingState, identityField) !== hasOwn(existing, identityField) ||
+            getOwn(incomingState, identityField) !== getOwn(existing, identityField)
+          ) {
+            throw new Error(
+              `flow_mission_state(action='save') cannot modify or remove '${identityField}' on existing mission '${missionId}' (fail-closed).`,
+            );
+          }
+        }
+        if (
+          hasOwn(incomingState, "awaitingPlanApproval") !== hasOwn(existing, "awaitingPlanApproval") ||
+          getOwn(incomingState, "awaitingPlanApproval") !== getOwn(existing, "awaitingPlanApproval")
+        ) {
+          throw new Error(
+            "flow_mission_state(action='save') cannot modify 'awaitingPlanApproval' (fail-closed).",
+          );
+        }
+        if (
+          hasOwn(incomingState, "planApproved") !== hasOwn(existing, "planApproved") ||
+          incomingPlanApproved !== existingPlanApproved
+        ) {
+          throw new Error(
+            "flow_mission_state(action='save') cannot modify 'planApproved' (fail-closed).",
+          );
+        }
+        if (
+          hasOwn(incomingState, "pendingPlanDigest") !== hasOwn(existing, "pendingPlanDigest") ||
+          getOwn(incomingState, "pendingPlanDigest") !== getOwn(existing, "pendingPlanDigest")
+        ) {
+          throw new Error(
+            "flow_mission_state(action='save') cannot modify 'pendingPlanDigest' (fail-closed).",
+          );
+        }
+        if (
+          hasOwn(incomingState, "approvedPlanDigest") !== hasOwn(existing, "approvedPlanDigest") ||
+          incomingApprovedDigest !== existingApprovedDigest
+        ) {
+          throw new Error(
+            "flow_mission_state(action='save') cannot modify 'approvedPlanDigest' (fail-closed).",
+          );
+        }
+        for (const field of FROZEN_MISSION_OBJECT_FIELDS) {
+          const hasIncoming = hasOwn(incomingState, field);
+          const hasExisting = hasOwn(existing, field);
+          if (
+            hasIncoming !== hasExisting ||
+            !isDeepStrictEqual(getOwn(incomingState, field), getOwn(existing, field))
+          ) {
+            throw new Error(
+              `flow_mission_state(action='save') cannot inject, modify, or remove protected field '${field}' (fail-closed).`,
+            );
+          }
+        }
+        const workflowManaged = isWorkflowManagedMission(existing);
+
+        const existingStages = getOwn(existing, "completedStages");
+        const incomingStages = getOwn(incomingState, "completedStages");
+        if (workflowManaged) {
+          if (
+            hasOwn(incomingState, "completedStages") !== hasOwn(existing, "completedStages") ||
+            !isDeepStrictEqual(incomingStages, existingStages)
+          ) {
+            throw new Error(
+              "flow_mission_state(action='save') cannot modify 'completedStages' on a workflow-managed mission (fail-closed).",
+            );
+          }
+        } else {
+          const existingProtected = extractProtectedStages(existingStages);
+          const incomingProtected = extractProtectedStages(incomingStages);
+          const addedProtected = [...incomingProtected].filter((s) => !existingProtected.has(s));
+          const removedProtected = [...existingProtected].filter((s) => !incomingProtected.has(s));
+          if (addedProtected.length > 0 || removedProtected.length > 0) {
+            const delta = [
+              ...addedProtected.map((s) => `+${s}`),
+              ...removedProtected.map((s) => `-${s}`),
+            ].join(", ");
+            throw new Error(
+              `flow_mission_state(action='save') cannot forge or remove protected completedStages (${delta}) (fail-closed).`,
+            );
+          }
+        }
+
+        const existingCurrentStage = getOwn(existing, "currentStage");
+        const incomingCurrentStage = getOwn(incomingState, "currentStage");
+        if (workflowManaged) {
+          if (
+            hasOwn(incomingState, "currentStage") !== hasOwn(existing, "currentStage") ||
+            incomingCurrentStage !== existingCurrentStage
+          ) {
+            throw new Error(
+              "flow_mission_state(action='save') cannot modify 'currentStage' on a workflow-managed mission (fail-closed).",
+            );
+          }
+        } else if (
+          incomingCurrentStage !== existingCurrentStage &&
+          !ALLOWED_MANUAL_CURRENT_STAGES.has(incomingCurrentStage)
+        ) {
+          throw new Error(
+            `flow_mission_state(action='save') cannot set currentStage='${String(incomingCurrentStage)}' on a manual mission; allowed stages are [${[...ALLOWED_MANUAL_CURRENT_STAGES].join(", ")}] (fail-closed).`,
+          );
+        }
+
+        const existingReceipts = getOwn(existing, "taskReceipts");
+        const incomingReceipts = getOwn(incomingState, "taskReceipts");
+        if (!isPlainObject(incomingReceipts)) {
+          throw new Error(
+            "flow_mission_state(action='save') requires 'taskReceipts' to be a plain object (fail-closed).",
+          );
+        }
+        if (
+          hasOwn(incomingState, "taskReceipts") !== hasOwn(existing, "taskReceipts") ||
+          !isDeepStrictEqual(incomingReceipts, existingReceipts)
+        ) {
+          throw new Error(
+            "flow_mission_state(action='save') cannot modify 'taskReceipts' (fail-closed).",
+          );
+        }
+
+        const existingFixRound = getOwn(existing, "fixRound");
+        const incomingFixRound = getOwn(incomingState, "fixRound");
+        if (workflowManaged) {
+          if (
+            hasOwn(incomingState, "fixRound") !== hasOwn(existing, "fixRound") ||
+            incomingFixRound !== existingFixRound
+          ) {
+            throw new Error(
+              "flow_mission_state(action='save') cannot modify 'fixRound' on a workflow-managed mission (fail-closed).",
+            );
+          }
+        } else {
+          if (
+            typeof incomingFixRound !== "number" ||
+            !Number.isInteger(incomingFixRound) ||
+            incomingFixRound < 0 ||
+            incomingFixRound > MAX_MANUAL_FIX_ROUND
+          ) {
+            throw new Error(
+              `flow_mission_state(action='save') received invalid 'fixRound' (${JSON.stringify(incomingFixRound)}); expected an integer between 0 and ${MAX_MANUAL_FIX_ROUND} (fail-closed).`,
+            );
+          }
+          if (typeof existingFixRound === "number" && incomingFixRound < existingFixRound) {
+            throw new Error(
+              `flow_mission_state(action='save') cannot decrease 'fixRound' from ${existingFixRound} to ${incomingFixRound} (fail-closed).`,
+            );
+          }
+        }
+        const allKeys = new Set([
+          ...Object.keys(existing),
+          ...Object.keys(incomingState),
+        ]);
+        for (const key of allKeys) {
+          if (ALLOWED_MCP_SAVE_MUTABLE_FIELDS.has(key)) {
+            continue;
+          }
+          const hasExisting = hasOwn(existing, key);
+          const hasIncoming = hasOwn(incomingState, key);
+          if (
+            hasExisting !== hasIncoming ||
+            !isDeepStrictEqual(getOwn(incomingState, key), getOwn(existing, key))
+          ) {
+            const verb = !hasExisting ? "inject" : !hasIncoming ? "remove" : "modify";
+            throw new Error(
+              `flow_mission_state(action='save') cannot ${verb} non-mutable mission field '${key}'; only [${[...ALLOWED_MCP_SAVE_MUTABLE_FIELDS].join(", ")}] may be updated via MCP save (fail-closed).`,
+            );
+          }
+        }
+        saveLocalMissionState(statePath, incomingState);
+        return { statePath, saved: true, summary: formatMissionSummary(incomingState) };
       }
-      if (args.action === "resume_plan") {
+      if (action === "resume_plan") {
         const state = loadLocalMissionState(statePath);
         if (!state) return { statePath, found: false, resumePlan: null };
         return { statePath, found: true, state, resumePlan: computeResumePlan(state) };
       }
-      throw new Error(`Unsupported mission action '${String(args.action)}'.`);
+      throw new Error(`Unsupported mission action '${String(action)}'.`);
     }
 
     case "flow_guard_control": {

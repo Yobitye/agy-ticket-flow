@@ -2,30 +2,54 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-  computeWorkspaceHash,
+  expandHomePath,
+  getAntigravityConfigDir,
   getPackageRoot,
   getTicketFlowStateRoot,
   HITL_RANK,
   isPathWithinDir,
   resolveFlowConfig,
   safeRealpath,
+  VALID_HITL_APPROVAL_MODES,
   VALID_HITL_MODES,
+  VALID_PRESETS,
 } from "./config.mjs";
 import {
+  classifyCommandGuardStoreAccess,
+  extractWorkflowArgs,
+  isProtectedStateWriteTarget,
+  isTicketFlowWorkflowCall,
+  parseMcpToolCall,
+  resolveGuardStatePath,
+  TICKET_FLOW_RO_TOOLS,
+  tokenMentionsProtectedStore,
+} from "./guard-store-matcher.mjs";
+import {
+  isValidMissionId,
+  loadLocalMissionState,
+  resolveMissionStatePath,
+  SAFE_MISSION_ID_RE,
+} from "./mission-state.mjs";
+import {
   boundariesOverlap,
+  computePlanDigest,
+  GLOB_CHAR_RE,
   isPrefixDir,
   isUnsafePath,
   normalizeBoundary,
+  stripGlobTail,
 } from "./plan-validator.mjs";
 import { globToRegExp } from "./skill-index.mjs";
 
+export { isTicketFlowWorkflowCall, parseMcpToolCall, resolveGuardStatePath };
+
 const DEFAULT_APPROVAL_TTL_MS = 10 * 60 * 1000;
+export const FORCE_ASK_APPROVAL_TTL_MS = 45_000;
 export const DEFAULT_LOCK_TTL_MS = 30 * 60 * 1000;
 export const MAX_SESSION_ENTRIES = 64;
 export const HANDSHAKE_MAX_AGE_MS = 10_000;
 export const HANDSHAKE_MAX_FUTURE_SKEW_MS = 5_000;
 const HEX_DIGEST_RE = /^[0-9a-f]{1,128}$/i;
-const GLOB_CHAR_RE = /[*?[\]{}]/;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export const READ_ONLY_SUBAGENTS = new Set([
@@ -66,6 +90,38 @@ const ALLOWED_GIT_BRANCH_FLAGS = new Set([
   "--remotes",
 ]);
 
+const ALLOWED_GIT_APPLY_FLAGS = new Set([
+  "--check",
+  "--stat",
+  "--numstat",
+  "--summary",
+  "-v",
+  "--verbose",
+  "-3",
+  "--3way",
+  "--index",
+  "--cached",
+]);
+
+const ALLOWED_GIT_APPLY_WHITESPACE_MODES = new Set([
+  "nowarn",
+  "warn",
+  "fix",
+  "error",
+  "error-all",
+]);
+
+const CROSS_PRESET_PROGRESS_STAGES = new Set([
+  "plan",
+  "plan_redteam",
+  "implement",
+  "integrate",
+  "gate",
+  "review_redteam",
+  "arbiter",
+  "fix",
+]);
+
 const ALLOWED_SIMPLE_READ_COMMANDS = new Set(["ls", "pwd", "cat", "head", "tail", "wc"]);
 const SHELL_CONTROL_RE = /[;|&`><\r\n\0\\$(){}~!]/;
 
@@ -82,51 +138,6 @@ export const SESSION_TIGHTEN_ACTIONS = new Set([
   "tighten_write_boundaries",
 ]);
 const READ_ONLY_MISSION_ACTIONS = new Set(["load", "resume_plan"]);
-
-const TICKET_FLOW_MCP_SERVERS = new Set([
-  "ticket-flow_tf-ro",
-  "tf-ro",
-  "ticket-flow_tf-ctl",
-  "tf-ctl",
-]);
-
-const TICKET_FLOW_MCP_TOOLS = new Set([
-  "flow_resolve_config",
-  "flow_normalize_ticket",
-  "flow_match_skills",
-  "flow_validate_plan",
-  "flow_arbiter_findings",
-  "flow_prepare_args",
-  "flow_guard_status",
-  "flow_repo_files",
-  "flow_repo_grep",
-  "flow_git_diff",
-  "flow_check_git_clean",
-  "flow_mission_state",
-  "flow_guard_control",
-]);
-
-const TICKET_FLOW_WORKFLOW_ARG_KEYS = new Set([
-  "hitl",
-  "hitlFloor",
-  "sessionKey",
-  "preReviewCommands",
-  "planApproved",
-  "approvedPlanDigest",
-  "missionId",
-  "enablePlanRedteam",
-  "enablePlanRedteamFor",
-  "maxDynamicSkills",
-  "skillCatalogSummary",
-  "injectedSkillsBlock",
-  "injectedSkillsByRole",
-  "nativeSkillsByRole",
-  "slots",
-  "redteamMode",
-  "trusted",
-]);
-
-const TICKET_FLOW_MENTION_RE = /(?:ticket[-_]flow|agy-ticket-flow)/i;
 
 function isPlainObject(value) {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -237,35 +248,6 @@ export function recordActiveFlowSession(state, sessionKey, now = Date.now()) {
     ...state,
     activeFlowSessions: capped,
   };
-}
-
-/**
- * Resolves the canonical workspace-scoped guard state path:
- * `<stateRoot>/guard/<workspaceHash>.json`.
- * Ignores conversationId and artifactDirectoryPath so main session, subagents,
- * and workflow agents share a single canonical guard state per workspace.
- */
-export function resolveGuardStatePath(cwdOrOptions, options = {}) {
-  let opts = options && typeof options === "object" ? options : {};
-  let first = cwdOrOptions;
-  if (first && typeof first === "object") {
-    opts = { ...first, ...opts };
-    first = opts.cwd;
-  }
-  if (opts.stateFile) return path.resolve(opts.stateFile);
-
-  const workspaceDir =
-    opts.cwd ||
-    (typeof first === "string" &&
-    (path.isAbsolute(first) ||
-      first.includes("/") ||
-      first.includes("\\") ||
-      first === "." ||
-      first === "..")
-      ? first
-      : process.cwd());
-
-  return path.join(getTicketFlowStateRoot(opts), "guard", `${computeWorkspaceHash(workspaceDir)}.json`);
 }
 
 export function createDefaultGuardState() {
@@ -554,25 +536,14 @@ export function saveGuardState(statePath, state) {
   return next;
 }
 
-function stripGlobTailLocal(pattern) {
-  const idx = pattern.search(GLOB_CHAR_RE);
-  if (idx === -1) return { base: pattern, isGlob: false };
-  const prefix = pattern.slice(0, idx);
-  const slashIdx = prefix.lastIndexOf("/");
-  return {
-    base: slashIdx === -1 ? "" : prefix.slice(0, slashIdx),
-    isGlob: true,
-  };
-}
-
 function isBoundaryContainedIn(candidateRaw, containerRaw) {
   const cand = normalizeBoundary(candidateRaw);
   const cont = normalizeBoundary(containerRaw);
   if (!cand || !cont || cand === "." || cont === ".") return false;
   if (cand === cont) return true;
 
-  const pCand = stripGlobTailLocal(cand);
-  const pCont = stripGlobTailLocal(cont);
+  const pCand = stripGlobTail(cand);
+  const pCont = stripGlobTail(cont);
 
   if (!pCont.isGlob) {
     if (!pCand.isGlob) {
@@ -942,56 +913,6 @@ export function isValidSessionHandshake(guardState, action, now = Date.now()) {
   return ageMs <= HANDSHAKE_MAX_AGE_MS && ageMs >= -HANDSHAKE_MAX_FUTURE_SKEW_MS;
 }
 
-function extractWorkflowArgs(args) {
-  if (args && typeof args.Args === "object" && args.Args !== null && !Array.isArray(args.Args)) {
-    return args.Args;
-  }
-  if (args && typeof args.args === "object" && args.args !== null && !Array.isArray(args.args)) {
-    return args.args;
-  }
-  return {};
-}
-
-/**
- * Detects whether a `run_workflow` call belongs to ticket-flow (by script path, inline mention, or ticket-flow Args keys).
- */
-export function isTicketFlowWorkflowCall(args, cwd, pkgRoot) {
-  const wfArgs = extractWorkflowArgs(args);
-  for (const key of Object.keys(wfArgs)) {
-    if (TICKET_FLOW_WORKFLOW_ARG_KEYS.has(key)) return true;
-  }
-
-  const scriptPath =
-    typeof args?.ScriptPath === "string"
-      ? args.ScriptPath.trim()
-      : typeof args?.scriptPath === "string"
-        ? args.scriptPath.trim()
-        : "";
-  if (scriptPath) {
-    if (/(?:ticket[-_]flow)/i.test(scriptPath)) return true;
-    const workflowsDir = path.join(pkgRoot, "workflows");
-    try {
-      if (isPathWithinDir(path.resolve(cwd, scriptPath), workflowsDir)) {
-        return true;
-      }
-    } catch {
-      // Ignore resolution errors
-    }
-  }
-
-  const inlineScript =
-    typeof args?.Script === "string"
-      ? args.Script.trim()
-      : typeof args?.script === "string"
-        ? args.script.trim()
-        : "";
-  if (inlineScript && TICKET_FLOW_MENTION_RE.test(inlineScript)) {
-    return true;
-  }
-
-  return false;
-}
-
 /**
  * Grants a single-use, digest-bound HITL plan approval token (RT-01).
  * Must only be called from operator CLI (`scripts/ticket-flow-guard.mjs`), never from agent MCP tools.
@@ -1177,6 +1098,20 @@ function cwdsOverlap(aRoot, bRoot) {
   return isPathWithinDir(realA, realB) || isPathWithinDir(realB, realA);
 }
 
+function rebaseBoundariesToAncestor(rawBounds, childRealRoot, ancestorRealRoot) {
+  const rel = path.relative(ancestorRealRoot, childRealRoot);
+  if (!rel || rel === ".") return rawBounds;
+  const prefix = normalizeBoundary(rel);
+  if (!prefix || prefix === "." || isUnsafePath(prefix)) return null;
+  const out = [];
+  for (const item of rawBounds) {
+    const norm = normalizeBoundary(item);
+    if (!norm || norm === "." || isUnsafePath(norm)) return null;
+    out.push(`${prefix}/${norm}`);
+  }
+  return out;
+}
+
 /**
  * Acquires a non-overlapping RT-06 concurrency write lock for a non-branch writer subagent.
  */
@@ -1204,13 +1139,35 @@ export function acquireWriteLock(state, lockRequest = {}) {
 
   for (const existing of active) {
     if (existing.lockId === lockId) continue;
-    if (!cwdsOverlap(realRoot, existing.workspaceRoot)) continue;
+    const existingRealRoot = safeRealpath(existing.workspaceRoot);
+    if (!isPathWithinDir(realRoot, existingRealRoot) && !isPathWithinDir(existingRealRoot, realRoot)) {
+      continue;
+    }
 
-    const existingBounds = Array.isArray(existing.boundaries) ? existing.boundaries : [];
-    const overlaps =
-      boundaries.length === 0 ||
-      existingBounds.length === 0 ||
-      boundaries.some((ba) => existingBounds.some((bb) => boundariesOverlap(ba, bb)));
+    const existingBounds = Array.isArray(existing.boundaries)
+      ? existing.boundaries.map(normalizeBoundary).filter(Boolean)
+      : [];
+
+    let overlaps = false;
+    if (boundaries.length === 0 || existingBounds.length === 0) {
+      overlaps = true;
+    } else if (realRoot === existingRealRoot) {
+      overlaps = boundaries.some((ba) => existingBounds.some((bb) => boundariesOverlap(ba, bb)));
+    } else if (isPathWithinDir(realRoot, existingRealRoot)) {
+      // Request root is nested inside existing root -> rebase request boundaries onto existing root
+      const rebasedReq = rebaseBoundariesToAncestor(boundaries, realRoot, existingRealRoot);
+      overlaps =
+        rebasedReq === null
+          ? true
+          : rebasedReq.some((ba) => existingBounds.some((bb) => boundariesOverlap(ba, bb)));
+    } else {
+      // Existing root is nested inside request root -> rebase existing boundaries onto request root
+      const rebasedExisting = rebaseBoundariesToAncestor(existingBounds, existingRealRoot, realRoot);
+      overlaps =
+        rebasedExisting === null
+          ? true
+          : boundaries.some((ba) => rebasedExisting.some((bb) => boundariesOverlap(ba, bb)));
+    }
 
     if (overlaps) {
       return {
@@ -1394,41 +1351,460 @@ export function isStrictlyReadOnlyCommand(cmd) {
   return false;
 }
 
-function commandReferencesGuardStore(cmd, guardDir, stateFile) {
-  if (!cmd) return false;
-  const deobfuscatedA = cmd.replace(/\\(.)/g, "$1").replace(/['"]/g, "");
-  const deobfuscatedB = cmd.replace(/['"]/g, "").replace(/\\(.)/g, "$1");
-  const variants = [
-    cmd,
-    cmd.replace(/\\/g, "/"),
-    deobfuscatedA,
-    deobfuscatedA.replace(/\\/g, "/"),
-    deobfuscatedB,
-    deobfuscatedB.replace(/\\/g, "/"),
-  ];
+const ASYNC_RUNNING_STATUS_RE =
+  /^(?:running|pending|queued|in_progress|started|background|launched|spawned|async)$/i;
+const ASYNC_RESPONSE_TEXT_RE =
+  /(?:created\s+the\s+following\s+subagent|(?:started|launched|spawned)\s+(?:a\s+|the\s+)?subagent\b|running\s+in\s+(?:the\s+)?background|launched\s+in\s+(?:the\s+)?background|started\s+in\s+(?:the\s+)?background|subagent\s+(?:is\s+)?(?:running|started|launched|spawned)\b|will\s+notify\s+you\s+when\s+(?:done|finished|complete)|background\s+subagent|\b(?:status|state)["']?\s*[:=]\s*["']?(?:running|pending|queued|in_progress|started|background|launched|spawned|async)["']?\b|\b(?:background|isBackground|async|running)["']?\s*[:=]\s*true\b)/i;
 
-  const candidates = [
-    path.resolve(guardDir).replace(/\\/g, "/"),
-    safeRealpath(guardDir).replace(/\\/g, "/"),
-  ];
-  if (stateFile) {
-    candidates.push(
-      path.resolve(stateFile).replace(/\\/g, "/"),
-      safeRealpath(stateFile).replace(/\\/g, "/"),
-    );
+/**
+ * Inspects a PostToolUse(invoke_subagent) payload to determine whether the subagent
+ * was merely launched asynchronously in the background (in which case its RT-06 write
+ * lock must NOT be released immediately on PostToolUse).
+ */
+export function isAsyncBackgroundSubagentResponse(payload) {
+  const roots = [
+    payload?.toolResponse,
+    payload?.toolOutput,
+    payload?.output,
+    payload?.result,
+    payload?.toolResult,
+    payload?.response,
+    payload?.toolCall?.response,
+    payload?.toolCall?.output,
+    payload?.toolCall?.result,
+  ].filter((v) => v !== undefined && v !== null);
+  if (roots.length === 0) return false;
+
+  const inspect = (node, depth = 0) => {
+    if (depth > 8 || node === null || node === undefined) return false;
+    if (typeof node === "string") {
+      if (ASYNC_RESPONSE_TEXT_RE.test(node)) return true;
+      const trimmed = node.trim();
+      if (
+        depth < 6 &&
+        ((trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+          (trimmed.startsWith("[") && trimmed.endsWith("]")))
+      ) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === "object" && inspect(parsed, depth + 1)) {
+            return true;
+          }
+        } catch {
+          // Not valid JSON; regex already checked above
+        }
+      }
+      return false;
+    }
+    if (Array.isArray(node)) {
+      return node.some((item) => inspect(item, depth + 1));
+    }
+    if (typeof node === "object") {
+      if (
+        (typeof node.status === "string" && ASYNC_RUNNING_STATUS_RE.test(node.status.trim())) ||
+        (typeof node.state === "string" && ASYNC_RUNNING_STATUS_RE.test(node.state.trim())) ||
+        node.background === true ||
+        node.isBackground === true ||
+        node.async === true ||
+        node.running === true
+      ) {
+        return true;
+      }
+      for (const value of Object.values(node)) {
+        if (inspect(value, depth + 1)) return true;
+      }
+    }
+    return false;
+  };
+
+  return roots.some((root) => inspect(root, 0));
+}
+
+function isSafeArtifactTarget(rawPath, cwd, stateRoot) {
+  if (typeof rawPath !== "string") return false;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return false;
+  if (/[\r\n\0$`*?[\]]/.test(trimmed)) return false;
+  const segments = trimmed.replace(/\\/g, "/").split("/");
+  if (segments.includes("..")) return false;
+
+  const expanded = expandHomePath(trimmed);
+  const abs = path.isAbsolute(expanded)
+    ? path.resolve(expanded)
+    : path.resolve(cwd, expanded);
+  const artifactsDir = path.join(stateRoot, "artifacts");
+  const realArtifacts = safeRealpath(artifactsDir);
+  const realTarget = safeRealpath(abs);
+  return isPathWithinDir(realTarget, realArtifacts) && realTarget !== realArtifacts;
+}
+
+function splitUnquotedAndSegments(cmd) {
+  const segments = [];
+  let current = "";
+  let quote = null;
+
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" || ch === "$" || ch === "`") return null;
+      if (ch === '"') quote = null;
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "&" && cmd[i + 1] === "&") {
+      const trimmed = current.trim();
+      if (!trimmed) return null;
+      segments.push(trimmed);
+      current = "";
+      i += 1;
+      continue;
+    }
+    if (/[;|&`<(){}!\\]/.test(ch)) {
+      return null;
+    }
+    current += ch;
   }
 
-  for (const text of variants) {
-    if (/\bticket-flow-guard(?:\.mjs)?\b/i.test(text)) return true;
-    if (/ticket-flow-state\/+guard\b/i.test(text)) return true;
-    if (/\$(?:\{)?(?:PLUGIN_DATA|AGY_TICKET_FLOW_STATE_DIR)(?:\})?\/+guard\b/i.test(text)) {
-      return true;
+  if (quote !== null) return null;
+  const tail = current.trim();
+  if (!tail) return null;
+  segments.push(tail);
+  return segments;
+}
+
+function splitSingleUnquotedRedirect(segment) {
+  let quote = null;
+  let redirectIdx = -1;
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
     }
-    for (const target of candidates) {
-      if (target && text.includes(target)) return true;
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ">") {
+      if (redirectIdx !== -1) return null; // Multiple redirects forbidden
+      const prev = i > 0 ? segment[i - 1] : "";
+      const next = i + 1 < segment.length ? segment[i + 1] : "";
+      if (/[0-9&]/.test(prev) || /[>|&]/.test(next)) return null;
+      redirectIdx = i;
+    }
+  }
+
+  if (quote !== null) return null;
+  if (redirectIdx === -1) return { left: segment, right: null };
+  return {
+    left: segment.slice(0, redirectIdx).trim(),
+    right: segment.slice(redirectIdx + 1).trim(),
+  };
+}
+
+function hasDangerousGitDiffFlag(tokens) {
+  for (const arg of tokens) {
+    if (
+      arg === "--output" ||
+      arg.startsWith("--output=") ||
+      arg.includes("--output") ||
+      arg === "-O" ||
+      arg.startsWith("-O") ||
+      arg === "--ext-diff" ||
+      arg.startsWith("--ext-diff=") ||
+      arg.includes("--ext-diff") ||
+      arg === "--textconv" ||
+      arg.startsWith("--textconv=") ||
+      arg.includes("--textconv")
+    ) {
+      return true;
     }
   }
   return false;
+}
+
+function isSafeStateRootArtifactCommand(cmd, cwd, stateRoot, protectedCandidates, checkCtx) {
+  if (typeof cmd !== "string" || !cmd.trim()) return false;
+  if (/[\r\n\0$`*?[\]]/.test(cmd)) return false;
+
+  const segments = splitUnquotedAndSegments(cmd.trim());
+  if (!segments || segments.length === 0) return false;
+
+  for (const seg of segments) {
+    const split = splitSingleUnquotedRedirect(seg);
+    if (!split) return false;
+
+    if (split.right !== null) {
+      const leftTokens = tokenizeSimpleCommand(split.left);
+      const rightTokens = tokenizeSimpleCommand(split.right);
+      if (!leftTokens || leftTokens.length < 2 || !rightTokens || rightTokens.length !== 1) {
+        return false;
+      }
+      if (leftTokens[0] !== "git" || leftTokens[1] !== "diff") {
+        return false;
+      }
+      if (hasDangerousGitDiffFlag(leftTokens.slice(2))) {
+        return false;
+      }
+      for (const tok of leftTokens.slice(2)) {
+        if (
+          tokenMentionsProtectedStore(tok, cwd, protectedCandidates, checkCtx) &&
+          !isSafeArtifactTarget(tok, cwd, stateRoot)
+        ) {
+          return false;
+        }
+      }
+      if (!isSafeArtifactTarget(rightTokens[0], cwd, stateRoot)) {
+        return false;
+      }
+      continue;
+    }
+
+    const tokens = tokenizeSimpleCommand(split.left);
+    if (!tokens || tokens.length === 0) return false;
+    const exe = tokens[0];
+    if (!exe || exe.includes("/") || exe.includes("\\") || exe.includes("=")) {
+      return false;
+    }
+
+    if (exe === "git") {
+      const sub = tokens[1];
+      if (!sub || sub.startsWith("-")) return false;
+      if (sub === "add") {
+        if (
+          tokens
+            .slice(2)
+            .some((tok) => tokenMentionsProtectedStore(tok, cwd, protectedCandidates, checkCtx))
+        ) {
+          return false;
+        }
+        continue;
+      }
+      if (sub === "apply") {
+        let afterDoubleDash = false;
+        let patchArgCount = 0;
+        for (const tok of tokens.slice(2)) {
+          if (!afterDoubleDash && tok === "--") {
+            afterDoubleDash = true;
+            continue;
+          }
+          if (!afterDoubleDash && tok.startsWith("-")) {
+            if (ALLOWED_GIT_APPLY_FLAGS.has(tok)) {
+              continue;
+            }
+            if (tok.startsWith("--whitespace=")) {
+              const wsMode = tok.slice("--whitespace=".length);
+              if (ALLOWED_GIT_APPLY_WHITESPACE_MODES.has(wsMode)) {
+                continue;
+              }
+            }
+            return false;
+          }
+          if (
+            tokenMentionsProtectedStore(tok, cwd, protectedCandidates, checkCtx) &&
+            !isSafeArtifactTarget(tok, cwd, stateRoot)
+          ) {
+            return false;
+          }
+          patchArgCount += 1;
+        }
+        if (patchArgCount === 0) return false;
+        continue;
+      }
+      if (ALLOWED_GIT_READ_SUBCOMMANDS.has(sub)) {
+        if ((sub === "diff" || sub === "log" || sub === "show") && hasDangerousGitDiffFlag(tokens.slice(2))) {
+          return false;
+        }
+        for (const tok of tokens.slice(2)) {
+          if (
+            tokenMentionsProtectedStore(tok, cwd, protectedCandidates, checkCtx) &&
+            !isSafeArtifactTarget(tok, cwd, stateRoot)
+          ) {
+            return false;
+          }
+        }
+        continue;
+      }
+      return false;
+    }
+
+    if (exe === "mkdir") {
+      const targets = [];
+      for (const tok of tokens.slice(1)) {
+        if (tok === "-p" || tok === "--parents") continue;
+        if (tok.startsWith("-")) return false;
+        targets.push(tok);
+      }
+      if (targets.length === 0) return false;
+      if (!targets.every((tok) => isSafeArtifactTarget(tok, cwd, stateRoot))) {
+        return false;
+      }
+      continue;
+    }
+
+    if (ALLOWED_SIMPLE_READ_COMMANDS.has(exe) || exe === "rg") {
+      if (exe === "rg") {
+        for (const tok of tokens.slice(1)) {
+          if (
+            tok === "--pre" ||
+            tok.startsWith("--pre=") ||
+            tok === "--pre-glob" ||
+            tok.startsWith("--pre-glob=") ||
+            tok === "--engine" ||
+            tok.startsWith("--engine=")
+          ) {
+            return false;
+          }
+        }
+      }
+      for (const tok of tokens.slice(1)) {
+        if (
+          tokenMentionsProtectedStore(tok, cwd, protectedCandidates, checkCtx) &&
+          !isSafeArtifactTarget(tok, cwd, stateRoot)
+        ) {
+          return false;
+        }
+      }
+      continue;
+    }
+
+    return false;
+  }
+
+  return true;
+}
+
+function commandReferencesGuardStore(cmd, stateRoot, stateFile, options = {}) {
+  const access = classifyCommandGuardStoreAccess(cmd, stateRoot, stateFile, options);
+  if (access.level === "strict") return true;
+  if (access.level === "none") return false;
+  return !isSafeStateRootArtifactCommand(
+    cmd,
+    access.cwd,
+    stateRoot,
+    access.protectedContainerCandidates,
+    access.checkCtx,
+  );
+}
+
+function sanitizeDefaultMissionId(rawId, fallback = "T-FLOW") {
+  const cand = String(rawId || "").trim();
+  if (
+    cand &&
+    !cand.includes("..") &&
+    !cand.includes("/") &&
+    !cand.includes("\\") &&
+    SAFE_MISSION_ID_RE.test(cand)
+  ) {
+    return cand;
+  }
+  let cleaned = cand.replace(/[^A-Za-z0-9._-]/g, "_");
+  while (cleaned.includes("..")) {
+    cleaned = cleaned.replaceAll("..", "_");
+  }
+  cleaned = cleaned.replace(/^[._-]+/, "").slice(0, 128);
+  if (cleaned && SAFE_MISSION_ID_RE.test(cleaned)) {
+    return cleaned;
+  }
+  if (cand) {
+    const digest = crypto.createHash("sha256").update(cand, "utf8").digest("hex").slice(0, 8);
+    let safeFb = String(fallback || "T-FLOW").replace(/[^A-Za-z0-9._-]/g, "_");
+    while (safeFb.includes("..")) {
+      safeFb = safeFb.replaceAll("..", "_");
+    }
+    safeFb = safeFb.replace(/^[._-]+/, "").slice(0, 119) || "T-FLOW";
+    const hashed = `${safeFb}-${digest}`;
+    if (SAFE_MISSION_ID_RE.test(hashed)) {
+      return hashed;
+    }
+  }
+  return fallback;
+}
+
+function missionFileExistsOnDisk(filePath) {
+  try {
+    fs.lstatSync(filePath);
+    return true;
+  } catch (err) {
+    if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+      return false;
+    }
+    return true;
+  }
+}
+
+function getSavedMissionRequiredHitl(missionState) {
+  if (!isPlainObject(missionState)) return "";
+  if (missionState.preset === "strict") return "strict";
+  const raw = missionState.requiredHitl;
+  if (raw === undefined || raw === null || raw === "") return "";
+  if (typeof raw !== "string" || !Object.prototype.hasOwnProperty.call(HITL_RANK, raw)) {
+    return "strict";
+  }
+  return raw;
+}
+
+function getSavedMissionRequiredApprovalMode(missionState) {
+  if (!isPlainObject(missionState)) return "";
+  if (missionState.preset === "strict" || getSavedMissionRequiredHitl(missionState) === "strict") {
+    return "cli-token";
+  }
+  const modes = [];
+  for (const key of ["requiredApprovalMode", "approvalMode"]) {
+    if (!Object.prototype.hasOwnProperty.call(missionState, key)) continue;
+    const raw = missionState[key];
+    if (raw === undefined || raw === null || raw === "") continue;
+    if (typeof raw !== "string" || !VALID_HITL_APPROVAL_MODES.has(raw)) {
+      return "cli-token";
+    }
+    modes.push(raw);
+  }
+  if (modes.includes("cli-token")) return "cli-token";
+  if (modes.includes("force_ask")) return "force_ask";
+  return "";
+}
+
+function checkCrossPresetResume(savedMission, targetPreset, missionId) {
+  if (!isPlainObject(savedMission)) return null;
+  const savedPreset = savedMission.preset;
+  if (
+    typeof savedPreset !== "string" ||
+    !VALID_PRESETS.has(savedPreset) ||
+    savedPreset === targetPreset
+  ) {
+    return null;
+  }
+  if (savedPreset === "strict" && targetPreset !== "strict") {
+    return `ticket-flow cross-preset guard: refusing to resume strict mission '${missionId}' via non-strict preset '${targetPreset}' (fail-closed).`;
+  }
+  const completedStages = Array.isArray(savedMission.completedStages)
+    ? savedMission.completedStages
+    : [];
+  const hasProgress = Boolean(
+    savedMission.awaitingPlanApproval === true ||
+      isPlainObject(savedMission.plan) ||
+      isPlainObject(savedMission.fastScope) ||
+      completedStages.some((stage) => CROSS_PRESET_PROGRESS_STAGES.has(stage)),
+  );
+  if (hasProgress) {
+    return `ticket-flow cross-preset guard: refusing to resume mission '${missionId}' (preset='${savedPreset}') via different preset '${targetPreset}' after plan/scope or implementation progress (fail-closed).`;
+  }
+  return null;
 }
 
 /**
@@ -1451,146 +1827,176 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
   const isCommandTool = toolName === "run_command";
   const isWorkflowTool = toolName === "run_workflow";
   const isSubagentTool = toolName === "invoke_subagent";
-  const isMcpTool = toolName === "call_mcp_tool";
+  const mcpCall = parseMcpToolCall(toolName, args);
+  const isMcpTool = mcpCall !== null;
 
   const stateRoot = getTicketFlowStateRoot(options);
-  const guardDir = path.join(stateRoot, "guard");
+  const userConfigPath = options.userConfigPath
+    ? path.resolve(expandHomePath(options.userConfigPath))
+    : path.join(getAntigravityConfigDir(), "ticket-flow.json");
   const sessionKey = getSessionKey(payload);
   const effective = getEffectiveGuardForSession(guardState, sessionKey);
 
-  // 0. Guard store integrity protection (always enforced)
-  if (isWriteTool) {
-    const rawTarget = String(args.Path ?? args.path ?? args.TargetFile ?? "").trim();
-    if (rawTarget) {
-      const absTarget = path.isAbsolute(rawTarget)
-        ? path.resolve(rawTarget)
-        : path.resolve(cwd, rawTarget);
-      if (
-        isPathWithinDir(absTarget, guardDir) ||
-        (options.stateFile && safeRealpath(absTarget) === safeRealpath(options.stateFile))
-      ) {
-        return {
-          decision: "deny",
-          reason:
-            "ticket-flow guard integrity protection: direct modification of guard state store is forbidden (fail-closed).",
-        };
-      }
-    }
-  }
-  if (isCommandTool) {
-    const cmd = String(args.CommandLine ?? args.command ?? "");
-    if (commandReferencesGuardStore(cmd, guardDir, options.stateFile)) {
-      return {
-        decision: "deny",
-        reason:
-          "ticket-flow guard integrity protection: shell access to guard store or ticket-flow-guard CLI is forbidden (fail-closed).",
-      };
-    }
-  }
-  if (isMcpTool) {
-    const mcpTool = String(args.ToolName ?? args.toolName ?? "").trim();
-    const mcpArgs =
-      args.Arguments && typeof args.Arguments === "object" && !Array.isArray(args.Arguments)
-        ? args.Arguments
-        : args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments)
-          ? args.arguments
-          : {};
-    if (mcpTool === "flow_guard_control") {
-      if (!MONOTONIC_GUARD_ACTIONS.has(String(mcpArgs.action ?? ""))) {
-        return {
-          decision: "deny",
-          reason:
-            "ticket-flow guard: forbidden unbinding action on flow_guard_control (fail-closed).",
-        };
-      }
-      if (
-        mcpArgs.scope !== undefined &&
-        mcpArgs.scope !== "session" &&
-        mcpArgs.scope !== "workspace"
-      ) {
-        return {
-          decision: "deny",
-          reason: `ticket-flow guard: invalid scope '${String(mcpArgs.scope)}' on flow_guard_control (expected 'session' or 'workspace'; fail-closed).`,
-        };
-      }
-    }
-  }
+  // Detect expired or lingering unconsumed `force_ask` token so non-matching PreToolUse calls
+  // immediately clear it (shortening the residual window after user clicks Reject).
+  const existingPa = guardState?.planApproval;
+  const nowMs = Date.now();
+  const isForceAskGrant = isPlainObject(existingPa) && existingPa.approvalSource === "force_ask";
+  const isExpiredForceAsk =
+    isForceAskGrant &&
+    (typeof existingPa.expiresAt !== "number" ||
+      !Number.isFinite(existingPa.expiresAt) ||
+      nowMs > existingPa.expiresAt);
+  const isLingeringForceAsk = isForceAskGrant && existingPa.workflowConsumed === false;
 
-  // 1. Read-only capability ceiling (RT-02 / F-05 — workspace OR session scoped)
-  if (effective.readOnly) {
-    if (isWriteTool) {
+  const currentWfArgs = isWorkflowTool ? extractWorkflowArgs(args) : {};
+  const currentReqMission =
+    typeof currentWfArgs.missionId === "string" ? currentWfArgs.missionId.trim() : "";
+  const currentReqDigest =
+    typeof currentWfArgs.approvedPlanDigest === "string"
+      ? currentWfArgs.approvedPlanDigest.trim().toLowerCase()
+      : "";
+  const matchesPendingForceAsk =
+    isForceAskGrant &&
+    !isExpiredForceAsk &&
+    isWorkflowTool &&
+    currentWfArgs.planApproved === true &&
+    Boolean(toolCallId) &&
+    typeof existingPa.toolCallId === "string" &&
+    existingPa.toolCallId === toolCallId &&
+    typeof existingPa.missionId === "string" &&
+    currentReqMission === existingPa.missionId &&
+    typeof existingPa.planDigest === "string" &&
+    currentReqDigest === existingPa.planDigest;
+
+  const shouldSweepForceAsk =
+    (isExpiredForceAsk || isLingeringForceAsk) && !matchesPendingForceAsk;
+
+  const finalizeResult = (result) => {
+    if (!shouldSweepForceAsk || result.decision === "force_ask") {
+      return result;
+    }
+    const baseNext = result._nextState || guardState;
+    if (baseNext && baseNext.planApproval === existingPa) {
       return {
-        decision: "deny",
-        reason: `ticket-flow read-only mode is active; blocking '${toolName}' (fail-closed).`,
+        ...result,
+        _nextState: {
+          ...baseNext,
+          planApproval: null,
+        },
       };
+    }
+    return result;
+  };
+
+  const evaluateInner = () => {
+    // 0. Guard store integrity protection (always enforced)
+    if (isWriteTool) {
+      const rawTarget = String(args.Path ?? args.path ?? args.TargetFile ?? "").trim();
+      if (rawTarget) {
+        const expandedTarget = expandHomePath(rawTarget);
+        const absTarget = path.isAbsolute(expandedTarget)
+          ? path.resolve(expandedTarget)
+          : path.resolve(cwd, expandedTarget);
+        if (isProtectedStateWriteTarget(absTarget, stateRoot, options.stateFile, userConfigPath)) {
+          return {
+            decision: "deny",
+            reason:
+              "ticket-flow guard integrity protection: direct modification of guard store, mission store, or user config is forbidden (fail-closed).",
+          };
+        }
+      }
     }
     if (isCommandTool) {
       const cmd = String(args.CommandLine ?? args.command ?? "");
-      if (!isStrictlyReadOnlyCommand(cmd)) {
+      if (
+        commandReferencesGuardStore(cmd, stateRoot, options.stateFile, {
+          cwd,
+          userConfigPath: options.userConfigPath,
+        })
+      ) {
         return {
           decision: "deny",
           reason:
-            "ticket-flow read-only mode is active; blocking shell command outside strict read-only allowlist (fail-closed).",
-        };
-      }
-    }
-    if (isWorkflowTool) {
-      return {
-        decision: "deny",
-        reason: "ticket-flow read-only mode is active; blocking 'run_workflow' (fail-closed).",
-      };
-    }
-    if (isSubagentTool) {
-      const typeName = String(args.TypeName ?? args.typeName ?? args.type ?? "").trim();
-      if (!READ_ONLY_SUBAGENTS.has(typeName)) {
-        return {
-          decision: "deny",
-          reason: `ticket-flow read-only mode is active; blocking non-read-only subagent '${typeName || "(unknown)"}' (fail-closed).`,
+            "ticket-flow guard integrity protection: shell access to guard store, mission store, user config, or ticket-flow-guard CLI is forbidden (fail-closed).",
         };
       }
     }
     if (isMcpTool) {
-      const serverName = String(args.ServerName ?? args.serverName ?? "").trim();
-      const mcpTool = String(args.ToolName ?? args.toolName ?? "").trim();
-      const mcpArgs =
-        args.Arguments && typeof args.Arguments === "object" && !Array.isArray(args.Arguments)
-          ? args.Arguments
-          : args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments)
-            ? args.arguments
-            : {};
-      const isRoServer = serverName === "ticket-flow_tf-ro" || serverName === "tf-ro";
-      const isCtlServer = serverName === "ticket-flow_tf-ctl" || serverName === "tf-ctl";
-      const allowedCtlInReadOnly =
-        isCtlServer &&
-        ((mcpTool === "flow_guard_control" &&
-          MONOTONIC_GUARD_ACTIONS.has(String(mcpArgs.action || ""))) ||
-          (mcpTool === "flow_mission_state" &&
-            READ_ONLY_MISSION_ACTIONS.has(String(mcpArgs.action || ""))));
-      if (!isRoServer && !allowedCtlInReadOnly) {
-        return {
-          decision: "deny",
-          reason: `ticket-flow read-only mode is active; blocking MCP tool '${serverName}:${mcpTool}' (fail-closed).`,
-        };
+      if (mcpCall.mcpTool === "flow_guard_control") {
+        if (!MONOTONIC_GUARD_ACTIONS.has(String(mcpCall.mcpArgs.action ?? ""))) {
+          return {
+            decision: "deny",
+            reason:
+              "ticket-flow guard: forbidden unbinding action on flow_guard_control (fail-closed).",
+          };
+        }
+        if (
+          mcpCall.mcpArgs.scope !== undefined &&
+          mcpCall.mcpArgs.scope !== "session" &&
+          mcpCall.mcpArgs.scope !== "workspace"
+        ) {
+          return {
+            decision: "deny",
+            reason: `ticket-flow guard: invalid scope '${String(mcpCall.mcpArgs.scope)}' on flow_guard_control (expected 'session' or 'workspace'; fail-closed).`,
+          };
+        }
       }
     }
-  }
 
-  // 1.5. MCP call active-session tracking & session-scoped flow_guard_control handshake
-  if (isMcpTool) {
-    const serverName = String(args.ServerName ?? args.serverName ?? "").trim();
-    const mcpTool = String(args.ToolName ?? args.toolName ?? "").trim();
-    const mcpArgs =
-      args.Arguments && typeof args.Arguments === "object" && !Array.isArray(args.Arguments)
-        ? args.Arguments
-        : args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments)
-          ? args.arguments
-          : {};
-    const isCtlServer = serverName === "ticket-flow_tf-ctl" || serverName === "tf-ctl";
-    const isPluginMcp =
-      TICKET_FLOW_MCP_SERVERS.has(serverName) ||
-      (!serverName && TICKET_FLOW_MCP_TOOLS.has(mcpTool));
+    // 1. Read-only capability ceiling (RT-02 / F-05 — workspace OR session scoped)
+    if (effective.readOnly) {
+      if (isWriteTool) {
+        return {
+          decision: "deny",
+          reason: `ticket-flow read-only mode is active; blocking '${toolName}' (fail-closed).`,
+        };
+      }
+      if (isCommandTool) {
+        const cmd = String(args.CommandLine ?? args.command ?? "");
+        if (!isStrictlyReadOnlyCommand(cmd)) {
+          return {
+            decision: "deny",
+            reason:
+              "ticket-flow read-only mode is active; blocking shell command outside strict read-only allowlist (fail-closed).",
+          };
+        }
+      }
+      if (isWorkflowTool) {
+        return {
+          decision: "deny",
+          reason: "ticket-flow read-only mode is active; blocking 'run_workflow' (fail-closed).",
+        };
+      }
+      if (isSubagentTool) {
+        const typeName = String(args.TypeName ?? args.typeName ?? args.type ?? "").trim();
+        if (!READ_ONLY_SUBAGENTS.has(typeName)) {
+          return {
+            decision: "deny",
+            reason: `ticket-flow read-only mode is active; blocking non-read-only subagent '${typeName || "(unknown)"}' (fail-closed).`,
+          };
+        }
+      }
+      if (isMcpTool) {
+        const allowedRoInReadOnly =
+          mcpCall.isRoServer && TICKET_FLOW_RO_TOOLS.has(mcpCall.mcpTool);
+        const allowedCtlInReadOnly =
+          mcpCall.isCtlServer &&
+          ((mcpCall.mcpTool === "flow_guard_control" &&
+            MONOTONIC_GUARD_ACTIONS.has(String(mcpCall.mcpArgs.action || ""))) ||
+            (mcpCall.mcpTool === "flow_mission_state" &&
+              READ_ONLY_MISSION_ACTIONS.has(String(mcpCall.mcpArgs.action || ""))));
+        if (!allowedRoInReadOnly && !allowedCtlInReadOnly) {
+          return {
+            decision: "deny",
+            reason: `ticket-flow read-only mode is active; blocking MCP tool '${mcpCall.serverName}:${mcpCall.mcpTool}' (fail-closed).`,
+          };
+        }
+      }
+    }
 
-    if (isPluginMcp) {
+    // 1.5. MCP call active-session tracking & session-scoped flow_guard_control handshake
+    if (isMcpTool && mcpCall.isPluginMcp) {
       let workingState = guardState;
       let stateDirty = false;
 
@@ -1599,11 +2005,11 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
         stateDirty = true;
       }
 
-      const action = String(mcpArgs.action ?? "");
+      const action = String(mcpCall.mcpArgs.action ?? "");
       if (
-        isCtlServer &&
-        mcpTool === "flow_guard_control" &&
-        mcpArgs.scope === "session" &&
+        mcpCall.canCtlHandshake &&
+        mcpCall.mcpTool === "flow_guard_control" &&
+        mcpCall.mcpArgs.scope === "session" &&
         SESSION_TIGHTEN_ACTIONS.has(action)
       ) {
         if (!isValidSessionKey(sessionKey)) {
@@ -1614,26 +2020,28 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
           };
         }
 
-        const rawMcpCwd = typeof mcpArgs.cwd === "string" ? mcpArgs.cwd.trim() : "";
-        const hasInvalidCwdType = mcpArgs.cwd !== undefined && typeof mcpArgs.cwd !== "string";
+        const rawMcpCwd = typeof mcpCall.mcpArgs.cwd === "string" ? mcpCall.mcpArgs.cwd.trim() : "";
+        const hasInvalidCwdType =
+          mcpCall.mcpArgs.cwd !== undefined && typeof mcpCall.mcpArgs.cwd !== "string";
+        const resolvedMcpCwd = rawMcpCwd ? path.resolve(cwd, expandHomePath(rawMcpCwd)) : "";
         const cwdMatches =
           !hasInvalidCwdType &&
-          (!rawMcpCwd || safeRealpath(path.resolve(cwd, rawMcpCwd)) === safeRealpath(cwd));
+          (!resolvedMcpCwd || safeRealpath(resolvedMcpCwd) === safeRealpath(cwd));
         const targetRoot =
           cwdMatches &&
-          typeof mcpArgs.workspaceRoot === "string" &&
-          mcpArgs.workspaceRoot.trim()
-            ? path.resolve(cwd, mcpArgs.workspaceRoot.trim())
-            : cwdMatches && rawMcpCwd
-              ? path.resolve(cwd, rawMcpCwd)
+          typeof mcpCall.mcpArgs.workspaceRoot === "string" &&
+          mcpCall.mcpArgs.workspaceRoot.trim()
+            ? path.resolve(cwd, expandHomePath(mcpCall.mcpArgs.workspaceRoot.trim()))
+            : cwdMatches && resolvedMcpCwd
+              ? resolvedMcpCwd
               : cwd;
 
         try {
           workingState = tightenSessionGuardState(workingState, sessionKey, action, {
             cwd,
             workspaceRoot: targetRoot,
-            writeBoundaries: mcpArgs.writeBoundaries,
-            minimumHitl: mcpArgs.minimumHitl,
+            writeBoundaries: mcpCall.mcpArgs.writeBoundaries,
+            minimumHitl: mcpCall.mcpArgs.minimumHitl,
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -1663,260 +2071,392 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
         };
       }
     }
-  }
 
-  // 2. Write-boundary enforcement (RT-06 / F-07 — workspace AND session boundaries enforced)
-  if (isWriteTool && effective.boundarySets.length > 0) {
-    const targetPath = String(args.Path ?? args.path ?? args.TargetFile ?? "").trim();
-    if (!targetPath) {
-      return {
-        decision: "deny",
-        reason: `ticket-flow write-boundary guard could not determine target path for '${toolName}' (fail-closed).`,
-      };
-    }
-    for (const boundarySet of effective.boundarySets) {
-      const root = boundarySet.workspaceRoot || guardState.activeWorkspaceRoot || cwd;
-      const boundaryCheck = checkWriteBoundaryAccess(targetPath, root, boundarySet.boundaries);
-      if (!boundaryCheck.ok) {
+    // 2. Write-boundary enforcement (RT-06 / F-07 — workspace AND session boundaries enforced)
+    if (isWriteTool && effective.boundarySets.length > 0) {
+      const rawTargetPath = String(args.Path ?? args.path ?? args.TargetFile ?? "").trim();
+      if (!rawTargetPath) {
         return {
           decision: "deny",
-          reason: `ticket-flow write-boundary guard: ${boundaryCheck.reason}`,
+          reason: `ticket-flow write-boundary guard could not determine target path for '${toolName}' (fail-closed).`,
         };
       }
-    }
-  }
-
-  // 3. Concurrency write lock enforcement & subagent scoping (RT-06 / F-07)
-  if (isSubagentTool) {
-    const typeName = String(args.TypeName ?? args.typeName ?? args.type ?? "").trim();
-    const workspaceMode = String(args.Workspace ?? args.workspace ?? "").trim().toLowerCase();
-    const isTicketFlowSubagent = typeName.startsWith("ticket-flow-");
-
-    let workingState = guardState;
-    let stateDirty = false;
-    if (
-      isTicketFlowSubagent &&
-      isValidSessionKey(sessionKey) &&
-      !hasActiveFlowSession(workingState, sessionKey)
-    ) {
-      workingState = recordActiveFlowSession(workingState, sessionKey);
-      stateDirty = true;
+      const targetPath = expandHomePath(rawTargetPath);
+      for (const boundarySet of effective.boundarySets) {
+        const root = boundarySet.workspaceRoot || guardState.activeWorkspaceRoot || cwd;
+        const boundaryCheck = checkWriteBoundaryAccess(targetPath, root, boundarySet.boundaries);
+        if (!boundaryCheck.ok) {
+          return {
+            decision: "deny",
+            reason: `ticket-flow write-boundary guard: ${boundaryCheck.reason}`,
+          };
+        }
+      }
     }
 
-    const lockWorkspace =
-      (typeof args.Cwd === "string" && args.Cwd.trim()) ||
-      (typeof args.cwd === "string" && args.cwd.trim()) ||
-      effective.activeWorkspaceRoot ||
-      guardState.activeWorkspaceRoot ||
-      cwd;
+    // 3. Concurrency write lock enforcement & subagent scoping (RT-06 / F-07)
+    if (isSubagentTool) {
+      const typeName = String(args.TypeName ?? args.typeName ?? args.type ?? "").trim();
+      const workspaceMode = String(args.Workspace ?? args.workspace ?? "").trim().toLowerCase();
+      const isTicketFlowSubagent = typeName.startsWith("ticket-flow-");
 
-    const activeUnexpiredLocks = pruneExpiredLocks(workingState.activeLocks, Date.now());
-    const hasWorkspaceActiveLock = activeUnexpiredLocks.some((lock) =>
-      cwdsOverlap(lockWorkspace, lock.workspaceRoot),
-    );
-
-    const shouldEnforceLock =
-      workspaceMode !== "branch" &&
-      (TICKET_FLOW_WRITER_SUBAGENTS.has(typeName) ||
-        (GENERIC_WRITER_SUBAGENTS.has(typeName) &&
-          (effective.isActiveFlowSession ||
-            hasWorkspaceActiveLock ||
-            effective.boundarySets.length > 0)));
-
-    if (shouldEnforceLock) {
-      const lockId =
-        toolCallId || `subagent-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
-      const lockBoundaries = Array.isArray(args.writeBoundaries)
-        ? args.writeBoundaries
-        : Array.isArray(effective.activeWriteBoundaries)
-          ? effective.activeWriteBoundaries
-          : [];
-      const lockRes = acquireWriteLock(workingState, {
-        lockId,
-        workspaceRoot: lockWorkspace,
-        boundaries: lockBoundaries,
-        owner: typeName,
-      });
-      if (!lockRes.ok) {
+      const hasUpperCwd = args.Cwd !== undefined && args.Cwd !== null && args.Cwd !== "";
+      const hasLowerCwd = args.cwd !== undefined && args.cwd !== null && args.cwd !== "";
+      if (
+        (hasUpperCwd && typeof args.Cwd !== "string") ||
+        (hasLowerCwd && typeof args.cwd !== "string")
+      ) {
         return {
           decision: "deny",
-          reason: `ticket-flow concurrency write lock (RT-06): ${lockRes.reason}`,
+          reason: "ticket-flow subagent guard: 'Cwd'/'cwd' must be a string (fail-closed).",
         };
       }
-      return {
-        decision: "allow",
-        _nextState: lockRes.state,
-      };
-    }
+      const rawUpperCwd = typeof args.Cwd === "string" ? args.Cwd.trim() : "";
+      const rawLowerCwd = typeof args.cwd === "string" ? args.cwd.trim() : "";
+      if (rawUpperCwd && rawLowerCwd) {
+        const resUpper = safeRealpath(path.resolve(cwd, expandHomePath(rawUpperCwd)));
+        const resLower = safeRealpath(path.resolve(cwd, expandHomePath(rawLowerCwd)));
+        if (resUpper !== resLower) {
+          return {
+            decision: "deny",
+            reason:
+              "ticket-flow subagent guard: ambiguous duplicate 'Cwd' and 'cwd' arguments (fail-closed).",
+          };
+        }
+      }
+      const rawSubCwd = rawUpperCwd || rawLowerCwd;
+      const resolvedSubCwd = rawSubCwd ? path.resolve(cwd, expandHomePath(rawSubCwd)) : "";
+      const isCrossCwd =
+        Boolean(resolvedSubCwd) && safeRealpath(resolvedSubCwd) !== safeRealpath(cwd);
 
-    if (stateDirty) {
-      return {
-        decision: "allow",
-        _nextState: workingState,
-      };
-    }
-  }
+      let targetState = guardState;
+      let targetEff = effective;
+      let targetStatePath = null;
+      if (isCrossCwd) {
+        targetStatePath = resolveGuardStatePath(
+          resolvedSubCwd,
+          options.stateRoot ? { stateRoot: options.stateRoot } : {},
+        );
+        try {
+          targetState = loadGuardState(targetStatePath);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            decision: "deny",
+            reason: `ticket-flow guard fail-closed (target invoke_subagent Cwd): ${msg}`,
+          };
+        }
+        targetEff = getEffectiveGuardForSession(targetState, sessionKey);
+        if (targetEff.readOnly && !READ_ONLY_SUBAGENTS.has(typeName)) {
+          return {
+            decision: "deny",
+            reason: `ticket-flow read-only mode is active on target workspace; blocking non-read-only subagent '${typeName || "(unknown)"}' (fail-closed).`,
+          };
+        }
+      }
 
-  // 4. HITL floor, trust authorization, cross-cwd merging, forbidden workflow args & planApproved gate on run_workflow launches
-  if (isWorkflowTool) {
-    const hasUpperArgs =
-      args && typeof args.Args === "object" && args.Args !== null && !Array.isArray(args.Args);
-    const hasLowerArgs =
-      args && typeof args.args === "object" && args.args !== null && !Array.isArray(args.args);
-    if (hasUpperArgs && hasLowerArgs) {
-      return {
-        decision: "deny",
-        reason:
-          "ticket-flow workflow guard: ambiguous duplicate 'Args' and 'args' objects on run_workflow (fail-closed).",
-      };
-    }
-    const wfArgs = extractWorkflowArgs(args);
+      let workingState = guardState;
+      let stateDirty = false;
+      if (
+        isTicketFlowSubagent &&
+        isValidSessionKey(sessionKey) &&
+        !hasActiveFlowSession(workingState, sessionKey)
+      ) {
+        workingState = recordActiveFlowSession(workingState, sessionKey);
+        stateDirty = true;
+      }
 
-    if (wfArgs.hitlFloor !== undefined) {
-      return {
-        decision: "deny",
-        reason:
-          "ticket-flow HITL guard (RT-01): 'hitlFloor' cannot be passed via workflow Args (fail-closed).",
-      };
-    }
+      let targetWorkingState = targetState;
+      let targetStateDirty = false;
+      if (
+        isCrossCwd &&
+        isTicketFlowSubagent &&
+        isValidSessionKey(sessionKey) &&
+        !hasActiveFlowSession(targetWorkingState, sessionKey)
+      ) {
+        targetWorkingState = recordActiveFlowSession(targetWorkingState, sessionKey);
+        targetStateDirty = true;
+      }
 
-    if (wfArgs.sessionKey !== undefined) {
-      return {
-        decision: "deny",
-        reason:
-          "ticket-flow session guard: 'sessionKey' cannot be passed via workflow Args (fail-closed).",
-      };
-    }
+      const lockWorkspace = isCrossCwd
+        ? targetEff.activeWorkspaceRoot || targetState.activeWorkspaceRoot || resolvedSubCwd
+        : effective.activeWorkspaceRoot || guardState.activeWorkspaceRoot || cwd;
 
-    if (
-      (Array.isArray(wfArgs.preReviewCommands) && wfArgs.preReviewCommands.length > 0) ||
-      (wfArgs.preReviewCommands !== undefined && !Array.isArray(wfArgs.preReviewCommands))
-    ) {
-      return {
-        decision: "deny",
-        reason:
-          "ticket-flow host-gate guard (RT-05): 'preReviewCommands' cannot be injected via workflow Args (fail-closed).",
-      };
-    }
-
-    if (wfArgs.cwd !== undefined && typeof wfArgs.cwd !== "string") {
-      return {
-        decision: "deny",
-        reason:
-          "ticket-flow workflow guard: 'cwd' in workflow Args must be a string (fail-closed).",
-      };
-    }
-
-    if (wfArgs.trusted !== undefined && typeof wfArgs.trusted !== "boolean") {
-      return {
-        decision: "deny",
-        reason:
-          "ticket-flow trust guard (RT-05): 'trusted' in workflow Args must be a boolean (fail-closed).",
-      };
-    }
-
-    const rawWfCwd = typeof wfArgs.cwd === "string" ? wfArgs.cwd.trim() : "";
-    const targetCwd = rawWfCwd ? path.resolve(cwd, rawWfCwd) : cwd;
-    const isCrossCwd = Boolean(rawWfCwd) && safeRealpath(targetCwd) !== safeRealpath(cwd);
-
-    let targetState = guardState;
-    let targetEff = effective;
-    if (isCrossCwd) {
-      const targetStatePath = resolveGuardStatePath(
-        targetCwd,
-        options.stateRoot ? { stateRoot: options.stateRoot } : {},
+      const activeUnexpiredLocks = pruneExpiredLocks(workingState.activeLocks, Date.now());
+      const hasWorkspaceActiveLock = activeUnexpiredLocks.some((lock) =>
+        cwdsOverlap(lockWorkspace, lock.workspaceRoot),
       );
-      try {
-        targetState = loadGuardState(targetStatePath);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+      const targetUnexpiredLocks = isCrossCwd
+        ? pruneExpiredLocks(targetWorkingState.activeLocks, Date.now())
+        : [];
+      const hasTargetActiveLock = targetUnexpiredLocks.some((lock) =>
+        cwdsOverlap(lockWorkspace, lock.workspaceRoot),
+      );
+
+      const shouldEnforceLock =
+        workspaceMode !== "branch" &&
+        (TICKET_FLOW_WRITER_SUBAGENTS.has(typeName) ||
+          (GENERIC_WRITER_SUBAGENTS.has(typeName) &&
+            (effective.isActiveFlowSession ||
+              targetEff.isActiveFlowSession ||
+              hasWorkspaceActiveLock ||
+              hasTargetActiveLock ||
+              effective.boundarySets.length > 0 ||
+              targetEff.boundarySets.length > 0)));
+
+      if (shouldEnforceLock) {
+        const lockId =
+          toolCallId || `subagent-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+        // Strictly derive write lock boundaries ONLY from active guard boundaries (never args.writeBoundaries)
+        const lockBoundaries = isCrossCwd
+          ? Array.isArray(targetEff.activeWriteBoundaries)
+            ? targetEff.activeWriteBoundaries
+            : []
+          : Array.isArray(effective.activeWriteBoundaries)
+            ? effective.activeWriteBoundaries
+            : [];
+
+        if (isCrossCwd) {
+          const cwdLockCheck = acquireWriteLock(workingState, {
+            lockId,
+            workspaceRoot: lockWorkspace,
+            boundaries: lockBoundaries,
+            owner: typeName,
+          });
+          if (!cwdLockCheck.ok) {
+            return {
+              decision: "deny",
+              reason: `ticket-flow concurrency write lock (RT-06): ${cwdLockCheck.reason}`,
+            };
+          }
+          const targetLockRes = acquireWriteLock(targetWorkingState, {
+            lockId,
+            workspaceRoot: lockWorkspace,
+            boundaries: lockBoundaries,
+            owner: typeName,
+          });
+          if (!targetLockRes.ok) {
+            return {
+              decision: "deny",
+              reason: `ticket-flow concurrency write lock (RT-06): ${targetLockRes.reason}`,
+            };
+          }
+          const overlapsCwd = cwdsOverlap(lockWorkspace, cwd) || cwdsOverlap(resolvedSubCwd, cwd);
+          const nextCwdState = overlapsCwd
+            ? cwdLockCheck.state
+            : stateDirty
+              ? workingState
+              : undefined;
+          return {
+            decision: "allow",
+            ...(nextCwdState ? { _nextState: nextCwdState } : {}),
+            _extraStateWrites: [{ statePath: targetStatePath, state: targetLockRes.state }],
+          };
+        }
+
+        const lockRes = acquireWriteLock(workingState, {
+          lockId,
+          workspaceRoot: lockWorkspace,
+          boundaries: lockBoundaries,
+          owner: typeName,
+        });
+        if (!lockRes.ok) {
+          return {
+            decision: "deny",
+            reason: `ticket-flow concurrency write lock (RT-06): ${lockRes.reason}`,
+          };
+        }
         return {
-          decision: "deny",
-          reason: `ticket-flow guard fail-closed (target Args.cwd): ${msg}`,
+          decision: "allow",
+          _nextState: lockRes.state,
         };
       }
-      targetEff = getEffectiveGuardForSession(targetState, sessionKey);
-      if (effective.readOnly || targetEff.readOnly) {
+
+      if (stateDirty || targetStateDirty) {
+        return {
+          decision: "allow",
+          ...(stateDirty ? { _nextState: workingState } : {}),
+          ...(targetStateDirty && targetStatePath
+            ? { _extraStateWrites: [{ statePath: targetStatePath, state: targetWorkingState }] }
+            : {}),
+        };
+      }
+    }
+
+    // 4. HITL floor, trust authorization, cross-cwd merging, forbidden workflow args & planApproved gate on run_workflow launches
+    if (isWorkflowTool) {
+      const hasUpperArgs =
+        args && typeof args.Args === "object" && args.Args !== null && !Array.isArray(args.Args);
+      const hasLowerArgs =
+        args && typeof args.args === "object" && args.args !== null && !Array.isArray(args.args);
+      if (hasUpperArgs && hasLowerArgs) {
         return {
           decision: "deny",
           reason:
-            "ticket-flow read-only mode is active on target workspace; blocking 'run_workflow' (fail-closed).",
+            "ticket-flow workflow guard: ambiguous duplicate 'Args' and 'args' objects on run_workflow (fail-closed).",
         };
       }
-    }
+      const wfArgs = extractWorkflowArgs(args);
 
-    if (wfArgs.trusted === true && targetState.trustedWorkspace !== true) {
-      return {
-        decision: "deny",
-        reason:
-          "ticket-flow trust guard (RT-05): 'trusted=true' requires explicit operator authorization via 'ticket-flow-guard.mjs trust --on --cwd <ws>' (fail-closed).",
-      };
-    }
-
-    const pkgRoot = options.packageRoot ? path.resolve(options.packageRoot) : getPackageRoot();
-    const isTfWorkflow = isTicketFlowWorkflowCall(args, cwd, pkgRoot);
-    const mergedGuardMinHitl = isCrossCwd
-      ? maxHitl(effective.minimumHitl, targetEff.minimumHitl)
-      : effective.minimumHitl;
-    const mergedIsActiveFlowSession = isCrossCwd
-      ? effective.isActiveFlowSession || targetEff.isActiveFlowSession
-      : effective.isActiveFlowSession;
-    const hasExplicitFloorLock = Boolean(
-      mergedGuardMinHitl &&
-        Object.prototype.hasOwnProperty.call(HITL_RANK, mergedGuardMinHitl) &&
-        HITL_RANK[mergedGuardMinHitl] > 0,
-    );
-
-    if (!hasExplicitFloorLock && !mergedIsActiveFlowSession && !isTfWorkflow) {
-      return { decision: "allow" };
-    }
-
-    const resolveLiveFloorFor = (dirPath) => {
-      try {
-        const resolvedCfg = resolveFlowConfig(dirPath, false, undefined, {
-          packageRoot: pkgRoot,
-          ...(options.userConfigPath ? { userConfigPath: options.userConfigPath } : {}),
-        });
-        if (
-          typeof resolvedCfg?.hitl === "string" &&
-          Object.prototype.hasOwnProperty.call(HITL_RANK, resolvedCfg.hitl)
-        ) {
-          return resolvedCfg.hitl;
-        }
-      } catch {
-        // Fail closed below
+      if (wfArgs.hitlFloor !== undefined) {
+        return {
+          decision: "deny",
+          reason:
+            "ticket-flow HITL guard (RT-01): 'hitlFloor' cannot be passed via workflow Args (fail-closed).",
+        };
       }
-      return "strict";
-    };
 
-    const liveConfigFloor = resolveLiveFloorFor(cwd);
-    const targetLiveFloor = isCrossCwd ? resolveLiveFloorFor(targetCwd) : liveConfigFloor;
-    const effectiveMinHitl = isCrossCwd
-      ? maxHitl(liveConfigFloor, targetLiveFloor, mergedGuardMinHitl)
-      : maxHitl(liveConfigFloor, mergedGuardMinHitl);
-    const effectiveMinRank =
-      effectiveMinHitl && Object.prototype.hasOwnProperty.call(HITL_RANK, effectiveMinHitl)
-        ? HITL_RANK[effectiveMinHitl]
-        : 0;
-    const targetBaselineRank =
-      targetLiveFloor && Object.prototype.hasOwnProperty.call(HITL_RANK, targetLiveFloor)
-        ? HITL_RANK[targetLiveFloor]
-        : 0;
+      if (wfArgs.sessionKey !== undefined) {
+        return {
+          decision: "deny",
+          reason:
+            "ticket-flow session guard: 'sessionKey' cannot be passed via workflow Args (fail-closed).",
+        };
+      }
 
-    if (effectiveMinHitl && effectiveMinRank > 0) {
+      if (
+        (Array.isArray(wfArgs.preReviewCommands) && wfArgs.preReviewCommands.length > 0) ||
+        (wfArgs.preReviewCommands !== undefined && !Array.isArray(wfArgs.preReviewCommands))
+      ) {
+        return {
+          decision: "deny",
+          reason:
+            "ticket-flow host-gate guard (RT-05): 'preReviewCommands' cannot be injected via workflow Args (fail-closed).",
+        };
+      }
+
+      if (wfArgs.cwd !== undefined && typeof wfArgs.cwd !== "string") {
+        return {
+          decision: "deny",
+          reason:
+            "ticket-flow workflow guard: 'cwd' in workflow Args must be a string (fail-closed).",
+        };
+      }
+
+      if (wfArgs.trusted !== undefined && typeof wfArgs.trusted !== "boolean") {
+        return {
+          decision: "deny",
+          reason:
+            "ticket-flow trust guard (RT-05): 'trusted' in workflow Args must be a boolean (fail-closed).",
+        };
+      }
+
+      const rawWfCwd = typeof wfArgs.cwd === "string" ? wfArgs.cwd.trim() : "";
+      const targetCwd = rawWfCwd ? path.resolve(cwd, expandHomePath(rawWfCwd)) : cwd;
+      const isCrossCwd = Boolean(rawWfCwd) && safeRealpath(targetCwd) !== safeRealpath(cwd);
+
+      let targetState = guardState;
+      let targetEff = effective;
+      if (isCrossCwd) {
+        const targetStatePath = resolveGuardStatePath(
+          targetCwd,
+          options.stateRoot ? { stateRoot: options.stateRoot } : {},
+        );
+        try {
+          targetState = loadGuardState(targetStatePath);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            decision: "deny",
+            reason: `ticket-flow guard fail-closed (target Args.cwd): ${msg}`,
+          };
+        }
+        targetEff = getEffectiveGuardForSession(targetState, sessionKey);
+        if (effective.readOnly || targetEff.readOnly) {
+          return {
+            decision: "deny",
+            reason:
+              "ticket-flow read-only mode is active on target workspace; blocking 'run_workflow' (fail-closed).",
+          };
+        }
+      }
+
+      if (wfArgs.trusted === true && targetState.trustedWorkspace !== true) {
+        return {
+          decision: "deny",
+          reason:
+            "ticket-flow trust guard (RT-05): 'trusted=true' requires explicit operator authorization via 'ticket-flow-guard.mjs trust --on --cwd <ws>' (fail-closed).",
+        };
+      }
+
+      const effectiveTrusted =
+        wfArgs.trusted === false ? false : targetState.trustedWorkspace === true;
+      const cwdEffectiveTrusted = isCrossCwd
+        ? wfArgs.trusted === false
+          ? false
+          : guardState.trustedWorkspace === true
+        : effectiveTrusted;
+
+      const pkgRoot = options.packageRoot ? path.resolve(options.packageRoot) : getPackageRoot();
+      const isTfWorkflow = isTicketFlowWorkflowCall(args, cwd, pkgRoot);
+      const mergedGuardMinHitl = isCrossCwd
+        ? maxHitl(effective.minimumHitl, targetEff.minimumHitl)
+        : effective.minimumHitl;
+      const mergedIsActiveFlowSession = isCrossCwd
+        ? effective.isActiveFlowSession || targetEff.isActiveFlowSession
+        : effective.isActiveFlowSession;
+      const hasExplicitFloorLock = Boolean(
+        mergedGuardMinHitl &&
+          Object.prototype.hasOwnProperty.call(HITL_RANK, mergedGuardMinHitl) &&
+          HITL_RANK[mergedGuardMinHitl] > 0,
+      );
+
+      if (!hasExplicitFloorLock && !mergedIsActiveFlowSession && !isTfWorkflow) {
+        return { decision: "allow" };
+      }
+
+      const resolveLiveConfigFor = (dirPath, isTrustedWs) => {
+        try {
+          return resolveFlowConfig(dirPath, isTrustedWs === true, undefined, {
+            packageRoot: pkgRoot,
+            ...(options.userConfigPath ? { userConfigPath: options.userConfigPath } : {}),
+          });
+        } catch {
+          return null;
+        }
+      };
+
+      const resolveLiveFloorFor = (dirPath, isTrustedWs = false) => {
+        const untrustedCfg = resolveLiveConfigFor(dirPath, false);
+        const untrustedFloor =
+          typeof untrustedCfg?.hitl === "string" &&
+          Object.prototype.hasOwnProperty.call(HITL_RANK, untrustedCfg.hitl)
+            ? untrustedCfg.hitl
+            : "strict";
+        if (!isTrustedWs) {
+          return untrustedFloor;
+        }
+        const trustedCfg = resolveLiveConfigFor(dirPath, true);
+        const trustedFloor =
+          typeof trustedCfg?.hitl === "string" &&
+          Object.prototype.hasOwnProperty.call(HITL_RANK, trustedCfg.hitl)
+            ? trustedCfg.hitl
+            : "strict";
+        return maxHitl(untrustedFloor, trustedFloor);
+      };
+
+      const liveConfigFloor = resolveLiveFloorFor(cwd, cwdEffectiveTrusted);
+      const targetLiveFloor = isCrossCwd
+        ? resolveLiveFloorFor(targetCwd, effectiveTrusted)
+        : liveConfigFloor;
+      const effectiveMinHitl = isCrossCwd
+        ? maxHitl(liveConfigFloor, targetLiveFloor, mergedGuardMinHitl)
+        : maxHitl(liveConfigFloor, mergedGuardMinHitl);
+      const effectiveMinRank =
+        effectiveMinHitl && Object.prototype.hasOwnProperty.call(HITL_RANK, effectiveMinHitl)
+          ? HITL_RANK[effectiveMinHitl]
+          : 0;
+      const targetBaselineRank =
+        targetLiveFloor && Object.prototype.hasOwnProperty.call(HITL_RANK, targetLiveFloor)
+          ? HITL_RANK[targetLiveFloor]
+          : 0;
+
       const inlineScript =
         typeof args.Script === "string"
           ? args.Script.trim()
           : typeof args.script === "string"
             ? args.script.trim()
             : "";
-      if (inlineScript) {
-        return {
-          decision: "deny",
-          reason: `ticket-flow HITL guard: inline 'Script' is blocked while HITL floor '${effectiveMinHitl}' is active (fail-closed).`,
-        };
-      }
-
       const scriptPath =
         typeof args.ScriptPath === "string"
           ? args.ScriptPath.trim()
@@ -1926,19 +2466,54 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
       const authenticFast = safeRealpath(path.join(pkgRoot, "workflows", "fast.py"));
       const authenticStandard = safeRealpath(path.join(pkgRoot, "workflows", "standard.py"));
       const authenticStrict = safeRealpath(path.join(pkgRoot, "workflows", "strict.py"));
-      const realScript = scriptPath ? safeRealpath(path.resolve(cwd, scriptPath)) : "";
-      const isAuthenticFast = realScript !== "" && realScript === authenticFast;
-      const isAuthenticStandard = realScript !== "" && realScript === authenticStandard;
-      const isAuthenticStrict = realScript !== "" && realScript === authenticStrict;
+      const realScript =
+        !inlineScript && scriptPath
+          ? safeRealpath(path.resolve(cwd, expandHomePath(scriptPath)))
+          : "";
+      const isAuthenticFastScript = realScript !== "" && realScript === authenticFast;
+      const isAuthenticStandardScript = realScript !== "" && realScript === authenticStandard;
+      const isAuthenticStrictScript = realScript !== "" && realScript === authenticStrict;
 
-      if (!isAuthenticFast && !isAuthenticStandard && !isAuthenticStrict) {
-        return {
-          decision: "deny",
-          reason: `ticket-flow HITL guard: workflow script '${scriptPath || "(missing)"}' does not resolve to an authentic bundled fast.py, standard.py, or strict.py while HITL floor '${effectiveMinHitl}' is active (fail-closed).`,
-        };
-      }
+      if (effectiveMinHitl && effectiveMinRank > 0) {
+        if (inlineScript) {
+          return {
+            decision: "deny",
+            reason: `ticket-flow HITL guard: inline 'Script' is blocked while HITL floor '${effectiveMinHitl}' is active (fail-closed).`,
+          };
+        }
 
-      if (wfArgs.hitl !== undefined) {
+        if (!isAuthenticFastScript && !isAuthenticStandardScript && !isAuthenticStrictScript) {
+          return {
+            decision: "deny",
+            reason: `ticket-flow HITL guard: workflow script '${scriptPath || "(missing)"}' does not resolve to an authentic bundled fast.py, standard.py, or strict.py while HITL floor '${effectiveMinHitl}' is active (fail-closed).`,
+          };
+        }
+
+        if (wfArgs.hitl !== undefined) {
+          const floorCheck = checkHitlFloor(effectiveMinHitl, wfArgs.hitl);
+          if (!floorCheck.ok) {
+            return {
+              decision: "deny",
+              reason: `ticket-flow HITL guard: ${floorCheck.reason}`,
+            };
+          }
+        } else if (isCrossCwd) {
+          return {
+            decision: "deny",
+            reason: `ticket-flow HITL guard: explicit 'hitl' satisfying floor '${effectiveMinHitl}' is required when Args.cwd differs from workspace cwd (fail-closed).`,
+          };
+        } else if (effectiveMinHitl === "strict" && !isAuthenticStrictScript) {
+          return {
+            decision: "deny",
+            reason: `ticket-flow HITL guard: HITL floor 'strict' requires authentic bundled strict.py or explicit hitl='strict' (blocked '${scriptPath}').`,
+          };
+        } else if (effectiveMinRank > targetBaselineRank && !isAuthenticStrictScript) {
+          return {
+            decision: "deny",
+            reason: `ticket-flow HITL guard: elevated guard HITL floor '${effectiveMinHitl}' exceeds config floor '${targetLiveFloor}'; explicit 'hitl' is required on '${scriptPath}' (fail-closed).`,
+          };
+        }
+      } else if (effectiveMinHitl && wfArgs.hitl !== undefined) {
         const floorCheck = checkHitlFloor(effectiveMinHitl, wfArgs.hitl);
         if (!floorCheck.ok) {
           return {
@@ -1946,76 +2521,265 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
             reason: `ticket-flow HITL guard: ${floorCheck.reason}`,
           };
         }
-      } else if (isCrossCwd) {
-        return {
-          decision: "deny",
-          reason: `ticket-flow HITL guard: explicit 'hitl' satisfying floor '${effectiveMinHitl}' is required when Args.cwd differs from workspace cwd (fail-closed).`,
-        };
-      } else if (effectiveMinHitl === "strict" && !isAuthenticStrict) {
-        return {
-          decision: "deny",
-          reason: `ticket-flow HITL guard: HITL floor 'strict' requires authentic bundled strict.py or explicit hitl='strict' (blocked '${scriptPath}').`,
-        };
-      } else if (effectiveMinRank > targetBaselineRank && !isAuthenticStrict) {
-        return {
-          decision: "deny",
-          reason: `ticket-flow HITL guard: elevated guard HITL floor '${effectiveMinHitl}' exceeds config floor '${targetLiveFloor}'; explicit 'hitl' is required on '${scriptPath}' (fail-closed).`,
-        };
       }
-    } else if (effectiveMinHitl && wfArgs.hitl !== undefined) {
-      const floorCheck = checkHitlFloor(effectiveMinHitl, wfArgs.hitl);
-      if (!floorCheck.ok) {
-        return {
-          decision: "deny",
-          reason: `ticket-flow HITL guard: ${floorCheck.reason}`,
-        };
-      }
-    }
 
-    if (wfArgs.planApproved !== undefined && typeof wfArgs.planApproved !== "boolean") {
-      return {
-        decision: "deny",
-        reason: "ticket-flow HITL plan approval guard: 'planApproved' must be a boolean (fail-closed).",
-      };
-    }
-
-    if (wfArgs.planApproved === true) {
-      if (isCrossCwd) {
+      if (wfArgs.planApproved !== undefined && typeof wfArgs.planApproved !== "boolean") {
         return {
           decision: "deny",
           reason:
-            "ticket-flow HITL plan approval guard: 'planApproved=true' cannot be used with a mismatched Args.cwd (fail-closed).",
+            "ticket-flow HITL plan approval guard: 'planApproved' must be a boolean (fail-closed).",
         };
       }
-      const tokenCheck = consumePlanApproval(guardState, {
-        missionId: wfArgs.missionId,
-        planDigest: wfArgs.approvedPlanDigest,
-        hasNewTicket:
-          wfArgs.ticket !== undefined && wfArgs.ticket !== null && wfArgs.ticket !== "",
-        resumeFromState: wfArgs.resumeFromState,
-      });
-      if (!tokenCheck.ok) {
+
+      // General cross-preset resume guard for bundled fast.py / standard.py / strict.py.
+      // Runs BEFORE consumePlanApproval and regardless of planApproved or HITL mode so
+      // cross-preset resume/downgrade is always blocked fail-closed without burning CLI tokens.
+      const targetPreset = isAuthenticFastScript
+        ? "fast"
+        : isAuthenticStandardScript
+          ? "standard"
+          : isAuthenticStrictScript
+            ? "strict"
+            : "";
+      if (targetPreset) {
+        const fallbackMissionId =
+          targetPreset === "fast" ? "T-FAST" : targetPreset === "strict" ? "T-STRICT" : "T-STD";
+        const explicitMissionId =
+          typeof wfArgs.missionId === "string" ? wfArgs.missionId.trim() : "";
+        const hasExplicitMissionId = isValidMissionId(explicitMissionId);
+        let candidateMissionIds = [];
+        if (hasExplicitMissionId) {
+          candidateMissionIds = [explicitMissionId];
+        } else if (
+          isPlainObject(wfArgs.ticket) &&
+          (typeof wfArgs.ticket.id === "string" ||
+            (typeof wfArgs.ticket.id === "number" && Number.isFinite(wfArgs.ticket.id))) &&
+          String(wfArgs.ticket.id).trim()
+        ) {
+          const derivedId = sanitizeDefaultMissionId(wfArgs.ticket.id, fallbackMissionId);
+          const hasTicketGoal = Boolean(wfArgs.ticket.goal);
+          candidateMissionIds =
+            hasTicketGoal || derivedId === fallbackMissionId
+              ? [derivedId]
+              : [derivedId, fallbackMissionId];
+        } else {
+          candidateMissionIds = [fallbackMissionId];
+        }
+
+        for (const candidateMissionId of candidateMissionIds) {
+          let missionPath;
+          try {
+            missionPath = resolveMissionStatePath(targetCwd, candidateMissionId, {
+              stateRoot: options.stateRoot,
+            });
+          } catch {
+            continue;
+          }
+          if (!missionFileExistsOnDisk(missionPath)) continue;
+
+          const savedMission = loadLocalMissionState(missionPath);
+          if (!savedMission) {
+            return {
+              decision: "deny",
+              reason: `ticket-flow cross-preset guard: persisted mission state for '${candidateMissionId}' is corrupted or unreadable (fail-closed).`,
+            };
+          }
+          const isDelivered =
+            Array.isArray(savedMission.completedStages) &&
+            savedMission.completedStages.includes("deliver");
+          const shouldCheckDelivered =
+            wfArgs.planApproved === true ||
+            (wfArgs.resumeFromState !== false &&
+              (hasExplicitMissionId ||
+                wfArgs.ticket === undefined ||
+                wfArgs.ticket === null));
+          if (!isDelivered || shouldCheckDelivered) {
+            const crossPresetReason = checkCrossPresetResume(
+              savedMission,
+              targetPreset,
+              candidateMissionId,
+            );
+            if (crossPresetReason) {
+              return {
+                decision: "deny",
+                reason: crossPresetReason,
+              };
+            }
+            const persistedHitl = getSavedMissionRequiredHitl(savedMission);
+            if (persistedHitl && wfArgs.hitl !== undefined) {
+              const persistedFloorCheck = checkHitlFloor(persistedHitl, wfArgs.hitl);
+              if (!persistedFloorCheck.ok) {
+                return {
+                  decision: "deny",
+                  reason: `ticket-flow persisted mission HITL guard (mission '${candidateMissionId}'): ${persistedFloorCheck.reason}`,
+                };
+              }
+            }
+          }
+        }
+      }
+
+      if (wfArgs.planApproved === true) {
+        if (isCrossCwd) {
+          return {
+            decision: "deny",
+            reason:
+              "ticket-flow HITL plan approval guard: 'planApproved=true' cannot be used with a mismatched Args.cwd (fail-closed).",
+          };
+        }
+        const hasNewTicket = wfArgs.ticket !== undefined && wfArgs.ticket !== null;
+        const tokenCheck = consumePlanApproval(guardState, {
+          missionId: wfArgs.missionId,
+          planDigest: wfArgs.approvedPlanDigest,
+          hasNewTicket,
+          resumeFromState: wfArgs.resumeFromState,
+        });
+        if (tokenCheck.ok) {
+          const nextState = isValidSessionKey(sessionKey)
+            ? recordActiveFlowSession(tokenCheck.state, sessionKey)
+            : tokenCheck.state;
+          return {
+            decision: "allow",
+            _nextState: nextState,
+          };
+        }
+
+        // Optional Antigravity native `force_ask` approval mode for `semi-auto` ONLY
+        // (`strict` HITL and `strict.py` ALWAYS require offline operator CLI digest-bound tokens).
+        const isAuthenticNonStrictScript = isAuthenticFastScript || isAuthenticStandardScript;
+        const effectiveRequestedHitl =
+          typeof wfArgs.hitl === "string" && VALID_HITL_MODES.has(wfArgs.hitl)
+            ? maxHitl(effectiveMinHitl, wfArgs.hitl)
+            : effectiveMinHitl;
+        const approvalCfg = resolveLiveConfigFor(cwd, effectiveTrusted);
+        const canUseForceAsk =
+          effectiveRequestedHitl === "semi-auto" &&
+          !inlineScript &&
+          !isAuthenticStrictScript &&
+          isAuthenticNonStrictScript &&
+          approvalCfg?.hitlApprovalMode === "force_ask" &&
+          approvalCfg?.hitl !== "strict" &&
+          !hasNewTicket &&
+          wfArgs.resumeFromState !== false;
+
+        if (canUseForceAsk) {
+          // Never overwrite an active, unconsumed/in-flight offline CLI approval token
+          const existingGrant = guardState.planApproval;
+          const hasActiveCliToken =
+            isPlainObject(existingGrant) &&
+            (existingGrant.consumed !== true || existingGrant.workflowConsumed === false) &&
+            typeof existingGrant.expiresAt === "number" &&
+            Number.isFinite(existingGrant.expiresAt) &&
+            Date.now() <= existingGrant.expiresAt &&
+            existingGrant.approvalSource !== "force_ask";
+          if (hasActiveCliToken) {
+            return {
+              decision: "deny",
+              reason:
+                "ticket-flow HITL plan approval guard: an active offline CLI plan approval token is present; consume or revoke it before using force_ask (fail-closed).",
+            };
+          }
+
+          const reqMissionId =
+            typeof wfArgs.missionId === "string" ? wfArgs.missionId.trim() : "";
+          const reqDigest =
+            typeof wfArgs.approvedPlanDigest === "string"
+              ? wfArgs.approvedPlanDigest.trim().toLowerCase()
+              : "";
+          if (isValidMissionId(reqMissionId) && HEX_DIGEST_RE.test(reqDigest)) {
+            let missionState = null;
+            try {
+              const missionPath = resolveMissionStatePath(cwd, reqMissionId, {
+                stateRoot: options.stateRoot,
+              });
+              missionState = loadLocalMissionState(missionPath);
+            } catch {
+              missionState = null;
+            }
+            const pendingDigest =
+              typeof missionState?.pendingPlanDigest === "string"
+                ? missionState.pendingPlanDigest.trim().toLowerCase()
+                : "";
+            const scriptMatchesPreset =
+              (isAuthenticFastScript && missionState?.preset === "fast") ||
+              (isAuthenticStandardScript && missionState?.preset === "standard");
+
+            let recomputedDigest = "";
+            if (scriptMatchesPreset) {
+              if (missionState.preset === "standard" && isPlainObject(missionState.plan)) {
+                recomputedDigest = computePlanDigest(missionState.plan).toLowerCase();
+              } else if (missionState.preset === "fast" && isPlainObject(missionState.fastScope)) {
+                recomputedDigest = computePlanDigest(missionState.fastScope).toLowerCase();
+              }
+            }
+
+            const persistedRequiredHitl = getSavedMissionRequiredHitl(missionState);
+            const persistedApprovalMode = getSavedMissionRequiredApprovalMode(missionState);
+            const missionRequiresCliToken =
+              persistedRequiredHitl === "strict" ||
+              persistedApprovalMode === "cli-token";
+
+            if (missionState && missionRequiresCliToken) {
+              return {
+                decision: "deny",
+                reason:
+                  `ticket-flow HITL plan approval guard: mission '${reqMissionId}' requires offline operator CLI token approval ` +
+                  `(persisted requiredHitl='${persistedRequiredHitl || "semi-auto"}', approvalMode='${persistedApprovalMode || "cli-token"}'); ` +
+                  `force_ask is forbidden (fail-closed).`,
+              };
+            }
+
+            if (
+              missionState &&
+              missionState.awaitingPlanApproval === true &&
+              missionState.preset !== "strict" &&
+              !missionRequiresCliToken &&
+              scriptMatchesPreset &&
+              pendingDigest &&
+              recomputedDigest &&
+              pendingDigest === reqDigest &&
+              recomputedDigest === pendingDigest
+            ) {
+              const forceAskState = {
+                ...guardState,
+                planApproval: {
+                  missionId: reqMissionId,
+                  planDigest: reqDigest,
+                  expiresAt: Date.now() + FORCE_ASK_APPROVAL_TTL_MS,
+                  consumed: true,
+                  workflowConsumed: false,
+                  approvalSource: "force_ask",
+                  ...(toolCallId ? { toolCallId } : {}),
+                },
+              };
+              const nextState = isValidSessionKey(sessionKey)
+                ? recordActiveFlowSession(forceAskState, sessionKey)
+                : forceAskState;
+              return {
+                decision: "force_ask",
+                reason: `Ticket-flow semi-auto plan approval required for mission '${reqMissionId}' (digest ${reqDigest.slice(0, 12)}). Confirm to execute Stage 2.`,
+                _nextState: nextState,
+              };
+            }
+          }
+        }
+
         return {
           decision: "deny",
           reason: `ticket-flow HITL plan approval guard: ${tokenCheck.reason}`,
         };
       }
-      const nextState = isValidSessionKey(sessionKey)
-        ? recordActiveFlowSession(tokenCheck.state, sessionKey)
-        : tokenCheck.state;
-      return {
-        decision: "allow",
-        _nextState: nextState,
-      };
+
+      if (isValidSessionKey(sessionKey) && !hasActiveFlowSession(guardState, sessionKey)) {
+        return {
+          decision: "allow",
+          _nextState: recordActiveFlowSession(guardState, sessionKey),
+        };
+      }
     }
 
-    if (isValidSessionKey(sessionKey) && !hasActiveFlowSession(guardState, sessionKey)) {
-      return {
-        decision: "allow",
-        _nextState: recordActiveFlowSession(guardState, sessionKey),
-      };
-    }
-  }
+    return { decision: "allow" };
+  };
 
-  return { decision: "allow" };
+  return finalizeResult(evaluateInner());
 }

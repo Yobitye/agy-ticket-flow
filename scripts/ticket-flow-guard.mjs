@@ -2,9 +2,16 @@
 // Local operator CLI for managing agy-ticket-flow workspace guard state (F-02).
 // Agents are blocked from running this CLI via PreToolUse hook guard integrity protection.
 
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { HITL_RANK, VALID_HITL_MODES } from "../core/config.mjs";
+import {
+  expandHomePath,
+  getAntigravityConfigDir,
+  HITL_RANK,
+  VALID_HITL_MODES,
+} from "../core/config.mjs";
 import {
   createDefaultGuardState,
   createDefaultSessionGuard,
@@ -19,11 +26,85 @@ import {
 
 const FORBIDDEN_SESSION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
+export const CONFIG_PROFILES = Object.freeze({
+  personal: Object.freeze({
+    preset: "fast",
+    hitl: "semi-auto",
+    hitlApprovalMode: "force_ask",
+  }),
+  auto: Object.freeze({
+    preset: "fast",
+    hitl: "auto",
+    hitlApprovalMode: "force_ask",
+  }),
+  team: Object.freeze({
+    preset: "standard",
+    hitl: "semi-auto",
+    hitlApprovalMode: "cli-token",
+  }),
+  strict: Object.freeze({
+    preset: "strict",
+    hitl: "strict",
+    hitlApprovalMode: "cli-token",
+  }),
+});
+
+function isPlainObject(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function sanitizeJsonValue(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeJsonValue(item));
+  }
+  if (isPlainObject(value)) {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (FORBIDDEN_SESSION_KEYS.has(k)) continue;
+      Object.defineProperty(out, k, {
+        value: sanitizeJsonValue(v),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  }
+  return value;
+}
+
+function atomicWriteJson(targetPath, payload) {
+  const resolved = path.resolve(targetPath);
+  const dir = path.dirname(resolved);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(resolved)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`,
+  );
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    fs.renameSync(tmpPath, resolved);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Best-effort cleanup
+    }
+    throw err;
+  }
+  return resolved;
+}
+
 const USAGE = [
   "Usage: node scripts/ticket-flow-guard.mjs <command> [options]",
   "",
   "Commands:",
   "  status [--cwd <dir>]",
+  "  init <personal|auto|team|strict> [--trust] [--force] [--cwd <dir>] [--config-file <path>]",
   "  trust --on|--off [--cwd <dir>]",
   "  set-read-only --on|--off [--session <id>] [--cwd <dir>]",
   "  set-hitl-floor <strict|semi-auto|auto> [--session <id>] [--cwd <dir>]",
@@ -31,6 +112,12 @@ const USAGE = [
   "  revoke-approval [--cwd <dir>]",
   "  reset [--cwd <dir>]",
   "  unlock <lockId|--all> [--cwd <dir>]",
+  "",
+  "Profiles (for init):",
+  "  personal            preset=fast, hitl=semi-auto, hitlApprovalMode=force_ask (daily solo dev)",
+  "  auto                preset=fast, hitl=auto, hitlApprovalMode=force_ask (zero-pause solo dev; strict stays CLI-gated)",
+  "  team                preset=standard, hitl=semi-auto, hitlApprovalMode=cli-token (team compliance floor)",
+  "  strict              preset=strict, hitl=strict, hitlApprovalMode=cli-token (production/high-compliance)",
   "",
   "Global options:",
   "  --cwd <dir>         Target workspace directory (default: process.cwd())",
@@ -49,6 +136,8 @@ const VALUE_FLAGS = new Set([
   "--plan-digest",
   "--ttl-ms",
   "--level",
+  "--profile",
+  "--config-file",
 ]);
 
 function parseArgs(argv) {
@@ -102,6 +191,88 @@ export function runGuardCli(argv) {
     case "status": {
       const state = loadGuardState(statePath);
       return { exitCode: 0, output: { statePath, state } };
+    }
+
+    case "init": {
+      const flagProfile =
+        typeof flags["--profile"] === "string" ? flags["--profile"].trim() : "";
+      const posProfile = String(restPositional[0] ?? "").trim();
+      if (flagProfile && posProfile && flagProfile !== posProfile) {
+        return {
+          exitCode: 2,
+          text: `Error: Conflicting profile arguments '${flagProfile}' and '${posProfile}'.`,
+          isError: true,
+        };
+      }
+      const profileName = flagProfile || posProfile;
+      if (!profileName || !Object.prototype.hasOwnProperty.call(CONFIG_PROFILES, profileName)) {
+        return {
+          exitCode: 2,
+          text: `Error: init requires a valid profile (${Object.keys(CONFIG_PROFILES).join(", ")}); got '${profileName || "(missing)"}'.\n\n${USAGE}`,
+          isError: true,
+        };
+      }
+      const profileValues = CONFIG_PROFILES[profileName];
+      const configPath = flags["--config-file"]
+        ? path.resolve(expandHomePath(flags["--config-file"]))
+        : path.join(getAntigravityConfigDir(), "ticket-flow.json");
+      const forceOverwrite = flags["--force"] === true;
+
+      let baseConfig = { version: 1 };
+      let mergedExisting = false;
+      if (!forceOverwrite && fs.existsSync(configPath)) {
+        let parsed;
+        try {
+          parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            exitCode: 1,
+            text: `Error: Existing config '${configPath}' is invalid JSON (${msg}); fix it or re-run with --force to overwrite.`,
+            isError: true,
+          };
+        }
+        if (!isPlainObject(parsed)) {
+          return {
+            exitCode: 1,
+            text: `Error: Existing config '${configPath}' must be a JSON object; fix it or re-run with --force to overwrite.`,
+            isError: true,
+          };
+        }
+        baseConfig = sanitizeJsonValue(parsed);
+        if (baseConfig.version === undefined) {
+          baseConfig.version = 1;
+        }
+        mergedExisting = true;
+      }
+
+      const nextConfig = {
+        ...baseConfig,
+        ...profileValues,
+      };
+      atomicWriteJson(configPath, nextConfig);
+
+      const output = {
+        profile: profileName,
+        configPath,
+        mergedExisting,
+        applied: { ...profileValues },
+        config: nextConfig,
+      };
+
+      if (flags["--trust"] === true) {
+        const state = loadGuardState(statePath);
+        const nextGuard = saveGuardState(statePath, {
+          ...state,
+          trustedWorkspace: true,
+          activeWorkspaceRoot: state.activeWorkspaceRoot || cwd,
+        });
+        output.trustedWorkspace = true;
+        output.statePath = statePath;
+        output.guardState = nextGuard;
+      }
+
+      return { exitCode: 0, output };
     }
 
     case "set-read-only": {

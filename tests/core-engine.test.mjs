@@ -13,6 +13,7 @@ import {
   mergeAndDeduplicateFindings,
 } from "../core/arbiter.mjs";
 import { getPackageRoot, loadDefaultConfig, resolveFlowConfig, toAntigravityModelTier } from "../core/config.mjs";
+import { matchesWriteBoundary, tightenGuardState } from "../core/guard-policy.mjs";
 import { createDefaultIntakeRegistry, normalizeTicketInput, validateTicketEnvelope } from "../core/intake-adapters.mjs";
 import {
   advanceMissionStage,
@@ -156,7 +157,8 @@ describe("config (4-layer merge, trust isolation, RT-01/RT-08 bounds, F-04 #6)",
 
       const untrusted = resolveFlowConfig(projDir, false, undefined, { userConfigPath: userCfg });
       assert.equal(untrusted.preset, "strict");
-      assert.equal(untrusted.hitl, "semi-auto");
+      assert.equal(untrusted.hitl, "strict");
+      assert.equal(untrusted.hitlApprovalMode, "cli-token");
       assert.equal(untrusted.projectConfigIgnored, true);
       assert.deepEqual(untrusted.gates.preReviewCommands, []);
       assert.equal(untrusted.gates.maxFixRounds, 10);
@@ -437,6 +439,29 @@ describe("plan-validator (DAG, writeBoundaries, worktree, RT-07, F-07, F-10 #3, 
     assert.equal(boundariesOverlap("src/auth/**", "src/billing/**"), false);
     assert.equal(boundariesOverlap("src/a.ts", "src/b.ts"), false);
     assert.equal(boundariesOverlap("src/auth", "src/auth-extra"), false);
+  });
+
+  it("treats bracketed route segments literally in plans, guards and boundary tightening", () => {
+    const dir = "src/[id]";
+    const file = dir + "/index.ts";
+    assert.equal(matchesWriteBoundary(file, dir), true);
+    assert.equal(matchesWriteBoundary(file, dir + "/*.{ts,tsx}"), true);
+    assert.equal(matchesWriteBoundary(file, "src/**/index.*"), true);
+    assert.equal(matchesWriteBoundary("src/i/index.ts", dir), false);
+    assert.equal(matchesWriteBoundary("src/[id]2/index.ts", dir), false);
+    assert.equal(boundariesOverlap(dir, file), true);
+    assert.equal(boundariesOverlap(dir, "src/[slug]"), false);
+    assert.equal(boundariesOverlap(dir + "/**", "src/[slug]/**"), false);
+
+    const tighten = (parent, child) => tightenGuardState(
+      { activeWriteBoundaries: [parent] },
+      "tighten_write_boundaries",
+      { writeBoundaries: [child] },
+    );
+    assert.deepEqual(tighten(dir, file).activeWriteBoundaries, [file]);
+    assert.deepEqual(tighten(dir + "/**", file).activeWriteBoundaries, [file]);
+    assert.throws(() => tighten(dir, "src/[slug]/index.ts"), /cannot widen/);
+    assert.throws(() => tighten(file, dir), /cannot widen/);
   });
 
   it("rejects brace-expanded traversal and .git paths in isUnsafePath and validatePlan (F-07 Probe 7)", () => {
@@ -1026,9 +1051,11 @@ describe("declarative plugin assets integrity", () => {
       assert.ok(preTools.includes(tool), `PreToolUse matcher must include ${tool}`);
     }
     const postTools = guardHooks.PostToolUse[0].matcher.split("|");
-    for (const tool of ["edit_file", "write_file", "run_command", "run_workflow", "invoke_subagent"]) {
-      assert.ok(postTools.includes(tool), `PostToolUse matcher must include ${tool}`);
-    }
+    assert.deepEqual(
+      postTools,
+      ["run_workflow", "invoke_subagent"],
+      "PostToolUse matcher must be narrowed to run_workflow|invoke_subagent to avoid idle Node cold starts",
+    );
 
     // All 6 agents: inheritMcp: false, NO inline mcpServers:, and NO unexpanded ${PLUGIN_ROOT}
     const agentsDir = path.join(root, "agents");
@@ -1082,13 +1109,17 @@ describe("declarative plugin assets integrity", () => {
       });
       assert.equal(resolvedDefault.preset, "standard");
       assert.equal(resolvedDefault.hitl, "semi-auto");
+      assert.equal(resolvedDefault.hitlApprovalMode, "force_ask");
       assert.ok(resolvedDefault.resolvedSlots.worker);
     } finally {
       fs.rmSync(tmpCleanCfg, { recursive: true, force: true });
     }
 
     const rulesBytes = fs.statSync(path.join(root, "rules", "AGENTS.md")).size;
-    assert.ok(rulesBytes > 100 && rulesBytes < 24000);
+    assert.ok(
+      rulesBytes >= 1024 && rulesBytes <= 2048,
+      `rules/AGENTS.md is unconditionally injected every turn and must stay 1-2 KiB (actual: ${rulesBytes})`,
+    );
 
     const skillsDir = path.join(root, "skills");
     const skillFolders = fs.readdirSync(skillsDir);
@@ -1098,5 +1129,195 @@ describe("declarative plugin assets integrity", () => {
       const fm = parseSkillFrontmatter(content, path.join(skillsDir, folder, "SKILL.md"));
       assert.equal(fm?.name, folder, `Skill folder '${folder}' must match frontmatter name`);
     }
+  });
+});
+
+describe("hardening v0.2: hitlApprovalMode config & Chinese intake/arbiter parity", () => {
+  it("resolves hitlApprovalMode fail-closed and prevents trusted project config from weakening explicit user cli-token", () => {
+    const tmp = makeTempDir("agy-tf-approval-mode-");
+    try {
+      const projDir = path.join(tmp, "proj");
+      fs.mkdirSync(path.join(projDir, ".agents"), { recursive: true });
+      const userCfg = path.join(tmp, "user-config.json");
+
+      // User explicitly enables force_ask
+      fs.writeFileSync(userCfg, JSON.stringify({ hitl: "semi-auto", hitlApprovalMode: "force_ask" }), "utf8");
+      const userForceAsk = resolveFlowConfig(projDir, false, undefined, { userConfigPath: userCfg });
+      assert.equal(userForceAsk.hitlApprovalMode, "force_ask");
+
+      // Invalid hitlApprovalMode falls back fail-closed to cli-token
+      fs.writeFileSync(userCfg, JSON.stringify({ hitlApprovalMode: "auto-approve" }), "utf8");
+      const invalidFallback = resolveFlowConfig(projDir, false, undefined, { userConfigPath: userCfg });
+      assert.equal(invalidFallback.hitlApprovalMode, "cli-token");
+      assert.ok(invalidFallback.warnings.some((w) => w.includes("Invalid hitlApprovalMode")));
+
+      // User explicit cli-token CANNOT be weakened to force_ask by trusted project config
+      fs.writeFileSync(userCfg, JSON.stringify({ hitlApprovalMode: "cli-token" }), "utf8");
+      fs.writeFileSync(
+        path.join(projDir, ".agents", "ticket-flow.json"),
+        JSON.stringify({ hitlApprovalMode: "force_ask" }),
+        "utf8",
+      );
+      const lockedCli = resolveFlowConfig(projDir, true, undefined, { userConfigPath: userCfg });
+      assert.equal(lockedCli.hitlApprovalMode, "cli-token");
+      assert.ok(lockedCli.warnings.some((w) => w.includes("attempted to weaken explicit user hitlApprovalMode")));
+
+      // Without explicit user preference, default is force_ask; trusted project config can tighten to cli-token while untrusted ignores it
+      fs.writeFileSync(userCfg, JSON.stringify({}), "utf8");
+      fs.writeFileSync(
+        path.join(projDir, ".agents", "ticket-flow.json"),
+        JSON.stringify({ hitlApprovalMode: "cli-token" }),
+        "utf8",
+      );
+      const untrustedProj = resolveFlowConfig(projDir, false, undefined, { userConfigPath: userCfg });
+      assert.equal(untrustedProj.hitlApprovalMode, "force_ask");
+      const trustedProj = resolveFlowConfig(projDir, true, undefined, { userConfigPath: userCfg });
+      assert.equal(trustedProj.hitlApprovalMode, "cli-token");
+
+      // Explicit user force_ask can still be tightened to cli-token by trusted project config
+      fs.writeFileSync(userCfg, JSON.stringify({ hitlApprovalMode: "force_ask" }), "utf8");
+      const tightenedProj = resolveFlowConfig(projDir, true, undefined, { userConfigPath: userCfg });
+      assert.equal(tightenedProj.hitlApprovalMode, "cli-token");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("parses Chinese Markdown & inline tickets with Chinese headings, colons, numbered lists, and risk hints", async () => {
+    const tmp = makeTempDir("agy-tf-zh-intake-");
+    try {
+      const zhTicket = [
+        "# T-ZH-01：订单支付接口增加幂等校验与库存并发锁",
+        "",
+        "## 目标",
+        "防止高并发下单场景下因重复回调导致的重复扣款与库存超卖，并保障数据迁移可回滚。",
+        "",
+        "## 验收标准",
+        "1、相同幂等键并发请求只创建一笔订单并返回 409/原结果",
+        "2、数据库事务加锁避免库存扣成负数",
+        "",
+        "## 非目标",
+        "- 不修改历史账单导出接口",
+        "",
+        "## 约束条件",
+        "- 保持现有对外接口契约向后兼容",
+        "- 严格校验登录鉴权令牌防止越权",
+        "",
+        "待确认：超时缓存过期时间默认是否设为 15 分钟？",
+      ].join("\n");
+
+      const mdPath = path.join(tmp, "zh-ticket.md");
+      fs.writeFileSync(mdPath, zhTicket, "utf8");
+
+      const fromFile = await normalizeTicketInput("./zh-ticket.md", tmp);
+      assert.equal(fromFile.title, "T-ZH-01：订单支付接口增加幂等校验与库存并发锁");
+      assert.ok(fromFile.goal.includes("重复扣款"));
+      assert.equal(fromFile.acceptanceCriteria.length, 2);
+      assert.ok(fromFile.acceptanceCriteria[0].includes("幂等键"));
+      assert.deepEqual(fromFile.nonGoals, ["不修改历史账单导出接口"]);
+      assert.equal(fromFile.constraints.length, 2);
+      assert.deepEqual(fromFile.openQuestions, ["超时缓存过期时间默认是否设为 15 分钟？"]);
+      for (const expectedHint of ["sql", "auth", "concurrency", "migration", "api", "financial", "performance"]) {
+        assert.ok(
+          fromFile.riskHints.includes(expectedHint),
+          `Expected Chinese riskHint '${expectedHint}', got [${fromFile.riskHints.join(", ")}]`,
+        );
+      }
+
+      const fromInline = await normalizeTicketInput(
+        "工单：T-ZH-02：修复登录鉴权SQL注入漏洞\n验收标准：参数化查询防止SQL注入\n风险提示：安全",
+        tmp,
+      );
+      assert.equal(fromInline.id, "T-ZH-02");
+      assert.equal(fromInline.title, "修复登录鉴权SQL注入漏洞");
+      assert.deepEqual(fromInline.acceptanceCriteria, ["参数化查询防止SQL注入"]);
+      assert.ok(fromInline.riskHints.includes("auth"));
+      assert.ok(fromInline.riskHints.includes("sql"));
+      assert.ok(fromInline.riskHints.includes("security"));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("filters Chinese vague locations & FUD while preserving concrete Chinese evidence and deduplicating Chinese titles", () => {
+    const reviewer = {
+      source: "reviewer",
+      verdict: "BLOCK",
+      findings: [
+        {
+          id: "RV-ZH-FUD-LOC",
+          severity: "P0",
+          category: "security",
+          title: "模糊位置应被过滤",
+          location: "整个项目",
+          evidence: "第 42 行未校验调用方权限导致越权访问",
+          attackPathOrRepro: "任意请求",
+          blastRadius: "数据泄漏",
+          minimalFix: "增加鉴权",
+          verification: "单测验证",
+        },
+        {
+          id: "RV-ZH-FUD-EVID",
+          severity: "P0",
+          category: "concurrency",
+          title: "空洞中文猜测应被过滤",
+          location: "src/order.ts:50",
+          evidence: "这段逻辑看起来可能有并发问题，建议考虑后续优化一下架构",
+          attackPathOrRepro: "高并发",
+          blastRadius: "未知",
+          minimalFix: "优化代码",
+          verification: "压测",
+        },
+        {
+          id: "RV-ZH-DUP",
+          severity: "P1",
+          category: "concurrency",
+          title: "订单创建接口未校验幂等键",
+          location: "src/order.ts:88",
+          evidence: "第 88 行未校验请求头幂等键直接写入订单表",
+          attackPathOrRepro: "并发重复提交相同订单",
+          blastRadius: "重复下单",
+          minimalFix: "校验唯一幂等键",
+          verification: "并发单测",
+        },
+      ],
+    };
+
+    const redteam = {
+      source: "redteam",
+      verdict: "BLOCK",
+      findings: [
+        {
+          id: "RT-ZH-PLACEHOLDER",
+          severity: "P0",
+          category: "security",
+          title: "占位符证据应被过滤",
+          location: "src/auth.ts:12",
+          evidence: "看起来不太安全。",
+          attackPathOrRepro: "无",
+          blastRadius: "无",
+          minimalFix: "加强安全",
+          verification: "无",
+        },
+        {
+          id: "RT-ZH-DUP-P0",
+          severity: "P0",
+          category: "concurrency",
+          title: "订单创建接口缺少幂等键校验",
+          location: "src/order.ts:90",
+          evidence: "高并发下可能触发复现：`src/order.ts:90` 未加锁校验幂等键直接写入导致双写重复扣款",
+          attackPathOrRepro: "同时发起两条携带相同 key 的 POST /orders 请求",
+          blastRadius: "用户被重复扣费",
+          minimalFix: "在数据库层增加幂等键唯一约束并返回已有订单",
+          verification: "新增并发幂等回归测试",
+        },
+      ],
+    };
+
+    const merged = mergeAndDeduplicateFindings(reviewer, redteam);
+    assert.equal(merged.rejectedCount, 3, "Expected vague Chinese location, speculative FUD, and placeholder to be dropped");
+    assert.equal(merged.p0.length, 1, "Expected duplicate Chinese finding to merge into higher severity P0");
+    assert.equal(merged.p0[0].id, "RT-ZH-DUP-P0");
+    assert.equal(merged.p1.length, 0);
   });
 });
