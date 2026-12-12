@@ -187,6 +187,21 @@ export async function handleHookPayload(payload, options = {}) {
           }
         }
       }
+    } else if (toolName === "run_workflow") {
+      const wfArgs = extractWorkflowArgs(args);
+      const rawWfCwd = typeof wfArgs.cwd === "string" ? wfArgs.cwd.trim() : "";
+      if (rawWfCwd) {
+        const resolvedWfCwd = path.resolve(cwd, expandHomePath(rawWfCwd));
+        if (safeRealpath(resolvedWfCwd) !== safeRealpath(cwd)) {
+          const targetPath = resolveGuardStatePath(
+            resolvedWfCwd,
+            options.stateRoot ? { stateRoot: options.stateRoot } : {},
+          );
+          if (!candidateStatePaths.includes(targetPath)) {
+            candidateStatePaths.push(targetPath);
+          }
+        }
+      }
     }
 
     const existingStatePaths = candidateStatePaths.filter((p) => fs.existsSync(p));
@@ -207,6 +222,24 @@ export async function handleHookPayload(payload, options = {}) {
         return {};
       }
 
+      if (toolName === "run_workflow" && fs.existsSync(statePath)) {
+        try {
+          const parentState = loadGuardState(statePath);
+          const pendingTargetCwd = parentState?.pendingForceAskTarget?.targetCwd;
+          if (typeof pendingTargetCwd === "string" && pendingTargetCwd.trim()) {
+            const pendingTargetPath = resolveGuardStatePath(
+              pendingTargetCwd,
+              options.stateRoot ? { stateRoot: options.stateRoot } : {},
+            );
+            if (fs.existsSync(pendingTargetPath) && !existingStatePaths.includes(pendingTargetPath)) {
+              existingStatePaths.push(pendingTargetPath);
+            }
+          }
+        } catch {
+          // Best-effort discovery of pending subdir force_ask target state.
+        }
+      }
+
       for (const curPath of existingStatePaths) {
         try {
           const state = loadGuardState(curPath);
@@ -224,7 +257,7 @@ export async function handleHookPayload(payload, options = {}) {
             }
           }
 
-          if (toolName === "run_workflow" && curPath === statePath) {
+          if (toolName === "run_workflow") {
             const pa = next.planApproval;
             if (pa && typeof pa === "object" && pa.approvalSource === "force_ask") {
               const expired =
@@ -236,6 +269,22 @@ export async function handleHookPayload(payload, options = {}) {
                 next = {
                   ...next,
                   planApproval: null,
+                };
+                dirty = true;
+              }
+            }
+
+            const pft = next.pendingForceAskTarget;
+            if (pft && typeof pft === "object") {
+              const expired =
+                typeof pft.expiresAt !== "number" ||
+                !Number.isFinite(pft.expiresAt) ||
+                Date.now() > pft.expiresAt;
+              const matchesCall = !pft.toolCallId || (toolCallId && pft.toolCallId === toolCallId);
+              if (matchesCall || expired) {
+                next = {
+                  ...next,
+                  pendingForceAskTarget: null,
                 };
                 dirty = true;
               }

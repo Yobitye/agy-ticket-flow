@@ -136,6 +136,8 @@ async def run_dag_workflow(
 
     artifact_dir = get_artifact_dir(wf_args, ticket["id"], cwd=cwd, mission_id=mission_id)
     write_artifact_json(artifact_dir, "ticket.json", ticket)
+    repo_ctx = describe_nested_repo_context(cwd)
+    nested_cwd_note = format_repo_cwd_instruction(cwd)
     effective_injected_skills = injected_skills if trusted else ""
     pre_review_cmds = list(cfg["gates"]["preReviewCommands"])
     gate_timeout_sec = max(1, int(cfg["gates"]["gateTimeoutMs"] / 1000))
@@ -307,6 +309,7 @@ async def run_dag_workflow(
         scout_prompt = "\n\n".join(filter(None, [
             scout_skills_block,
             scout_intro,
+            nested_cwd_note,
             format_ticket_block(ticket),
             scout_outro,
         ]))
@@ -377,12 +380,14 @@ async def run_dag_workflow(
             "\n\n".join(filter(None, [
                 planner_skills_block,
                 f"Create an L-tier contract-first ExecutionPlan for {ticket['id']} in `{cwd}`.",
+                nested_cwd_note,
                 "Freeze sharedContractFiles first; isolate concurrent writers with worktree: true and strictly disjoint writeBoundaries; include an integrator task when parallel lanes exist.",
             ]))
             if is_strict
             else "\n\n".join(filter(None, [
                 planner_skills_block,
                 f"You are creating an executable DAG plan for ticket {ticket['id']} in `{cwd}`.",
+                nested_cwd_note,
                 "Enforce disjoint repo-relative writeBoundaries, worktree: true for concurrent writers, no cycles, and skill budget <= " + str(max_dynamic_skills) + ".",
             ]))
         )
@@ -884,7 +889,7 @@ async def run_dag_workflow(
         for layer_idx, layer_keys in enumerate(topo_layers):
             layer_tasks = [tasks_by_key[k] for k in layer_keys]
             layer_all_writers = [t for t in layer_tasks if t["agentSlot"] in WRITER_SLOTS]
-            if len(layer_all_writers) > 1:
+            if len(layer_all_writers) > 1 and repo_ctx["canBranch"]:
                 used_parallel_branches = True
                 flow_state["usedParallelBranches"] = True
 
@@ -898,7 +903,15 @@ async def run_dag_workflow(
 
             pending_writers = [t for t in pending_tasks if t["agentSlot"] in WRITER_SLOTS]
 
-            if len(pending_writers) > 1:
+            if len(pending_writers) > 1 and not repo_ctx["canBranch"]:
+                log(
+                    f"[{preset}] Layer {layer_idx}: target repo '{cwd}' is nested inside workspace "
+                    f"'{repo_ctx['workspaceRoot']}' (rel='{repo_ctx['relPath'] or '.'}'); executing "
+                    f"{len(pending_writers)} disjoint writer task(s) sequentially on workspace='inherit' "
+                    f"with pre/post writeBoundaries auditing instead of workspace='branch'."
+                )
+
+            if len(pending_writers) > 1 and repo_ctx["canBranch"]:
                 used_parallel_branches = True
                 flow_state["usedParallelBranches"] = True
                 patch_attempt = int(flow_state.get("patchAttempt") or 0) + 1
@@ -1134,6 +1147,7 @@ async def run_dag_workflow(
                     t_prompt = "\n\n".join(filter(None, [
                         task_skills_block,
                         f"Execute {'strict ' if is_strict else ''}task `{t['key']}` ({t['title']}) for ticket {ticket['id']} in `{cwd}`.",
+                        nested_cwd_note,
                         format_ticket_block(ticket),
                         f"Write boundaries (STRICT): {json.dumps(effective_prompt_bounds)}" if is_writer else "Read-only task: do NOT edit repository files.",
                         f"Read hints: {json.dumps(t['readHints'])}",
@@ -1660,6 +1674,7 @@ async def run_dag_workflow(
             prompt="\n\n".join(filter(None, [
                 cur_rendered.get("worker-fallback", ""),
                 f"You are the Stage 4 remediation worker for {'strict ' if is_strict else ''}ticket {ticket['id']} in `{cwd}`.",
+                nested_cwd_note,
                 f"Obey plan writeBoundaries strictly: {json.dumps(all_plan_write_boundaries)}",
             ])),
             schema=WORKER_RESULT_SCHEMA,
@@ -1769,6 +1784,7 @@ async def run_dag_workflow(
         rev_prompt = "\n\n".join(filter(None, [
             reviewer_skills_block,
             f"{'Strict f' if is_strict else 'F'}resh-context evidence-driven code review for ticket {ticket['id']} in `{cwd}`.",
+            nested_cwd_note,
             format_ticket_block(ticket),
             f"Plan (`{flow_state['planRef']}`) and diff (`{diff_ref}`). Inspect diff + surrounding code.",
             "Emit strict JSON matching schemas/finding.schema.json with source='reviewer'.",
@@ -1776,6 +1792,7 @@ async def run_dag_workflow(
         rt_prompt = "\n\n".join(filter(None, [
             redteam_skills_block,
             f"{'Strict f' if is_strict else 'F'}resh-context adversarial red-team challenge for ticket {ticket['id']} in `{cwd}`.",
+            nested_cwd_note,
             format_redteam_mode_instruction(redteam_mode),
             format_ticket_block(ticket),
             f"Plan (`{flow_state['planRef']}`) and diff (`{diff_ref}`). Hunt exploits, races, trust bypasses, and rollback flaws.",

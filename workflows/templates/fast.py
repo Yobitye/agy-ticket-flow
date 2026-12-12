@@ -114,6 +114,7 @@ if preflight_error:
 else:
     artifact_dir = get_artifact_dir(wf_args, ticket["id"], cwd=cwd, mission_id=mission_id)
     write_artifact_json(artifact_dir, "ticket.json", ticket)
+    nested_cwd_note = format_repo_cwd_instruction(cwd)
     effective_injected_skills = injected_skills if trusted else ""
     pre_review_cmds = list(cfg["gates"]["preReviewCommands"])
     gate_timeout_sec = max(1, int(cfg["gates"]["gateTimeoutMs"] / 1000))
@@ -300,6 +301,7 @@ else:
         scout_prompt = "\n\n".join(filter(None, [
             scout_skills_block,
             f"Perform fast Stage 0 read-only reconnaissance for ticket {ticket['id']} in `{cwd}`.",
+            nested_cwd_note,
             format_ticket_block(ticket),
             "Return a concise Markdown context map: writable target files vs read-only related/reference files (with line ranges), shared contracts, verify commands, and key risks.",
         ]))
@@ -834,6 +836,7 @@ else:
                 prompt="\n\n".join(filter(None, [
                     worker_skills_block,
                     f"You are implementing S-tier ticket {ticket['id']} in `{cwd}`.",
+                    nested_cwd_note,
                     scope_guidance,
                     "Follow all constraints, keep diffs minimal, run targeted tests, and report structured results.",
                 ])),
@@ -846,6 +849,7 @@ else:
 
             impl_prompt = "\n\n".join(filter(None, [
                 worker_skills_block,
+                nested_cwd_note,
                 format_ticket_block(ticket),
                 scope_guidance,
                 f"Scout context artifact: `{context_ref}`\n\n{context_md[:6000]}",
@@ -961,6 +965,7 @@ else:
                 prompt="\n\n".join(filter(None, [
                     worker_skills_block,
                     f"You are the Stage 4 remediation worker for S-tier ticket {ticket['id']} in `{cwd}`.",
+                    nested_cwd_note,
                     _format_fast_scope_guidance(),
                     "Follow all constraints, keep diffs minimal, run targeted tests, and report structured results.",
                 ])),
@@ -1071,6 +1076,7 @@ else:
             review_prompt = "\n\n".join(filter(None, [
                 reviewer_skills_block,
                 f"Perform fresh-context evidence-driven code review for ticket {ticket['id']} in `{cwd}`.",
+                nested_cwd_note,
                 format_ticket_block(ticket),
                 f"Unified diff artifact: `{diff_ref}` (also inspect via `flow_git_diff` and `read_file`).",
                 f"Worker summary: {worker_result.get('summary', '')}",
