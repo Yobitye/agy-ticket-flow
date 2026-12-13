@@ -417,16 +417,81 @@ def _parse_bounded_int(val, default, lo, hi):
     return max(lo, min(hi, parsed))
 
 
-def get_workspace_cwd(wf_args):
-    explicit = wf_args.get("cwd") if isinstance(wf_args, dict) else None
-    if isinstance(explicit, str) and explicit.strip():
-        return os.path.abspath(explicit.strip())
+def get_primary_workspace_root():
     try:
         ws = WORKSPACES
     except NameError:
         ws = ()
-    if ws and len(ws) > 0:
-        return os.path.abspath(ws[0])
+    if ws and len(ws) > 0 and isinstance(ws[0], str) and ws[0].strip():
+        return os.path.abspath(ws[0].strip())
+    return ""
+
+
+def describe_nested_repo_context(cwd):
+    abs_cwd = os.path.abspath(str(cwd or os.getcwd()))
+    real_cwd = os.path.realpath(abs_cwd)
+    ws_root = get_primary_workspace_root()
+    if not ws_root:
+        return {
+            "isNested": False,
+            "canBranch": True,
+            "workspaceRoot": "",
+            "repoRoot": abs_cwd,
+            "relPath": "",
+        }
+    real_ws = os.path.realpath(ws_root)
+    if real_cwd == real_ws:
+        return {
+            "isNested": False,
+            "canBranch": True,
+            "workspaceRoot": ws_root,
+            "repoRoot": abs_cwd,
+            "relPath": "",
+        }
+    rel_path = ""
+    try:
+        rel_candidate = os.path.relpath(real_cwd, real_ws)
+        if rel_candidate and not rel_candidate.startswith("..") and not os.path.isabs(rel_candidate):
+            rel_path = rel_candidate.replace("\\", "/")
+    except ValueError:
+        rel_path = ""
+    # When target repo `cwd` differs from primary workspace root `WORKSPACES[0]`
+    # (for example, a nested git repo inside a non-git parent management folder),
+    # Antigravity `workspace="branch"` clones/branches `WORKSPACES[0]` rather than `cwd`.
+    # Mark `canBranch=False` so multi-writer layers execute sequentially on `workspace="inherit"`
+    # with per-task pre/post writeBoundaries snapshot auditing (never concurrent on inherit).
+    return {
+        "isNested": True,
+        "canBranch": False,
+        "workspaceRoot": ws_root,
+        "repoRoot": abs_cwd,
+        "relPath": rel_path,
+    }
+
+
+def format_repo_cwd_instruction(cwd):
+    ctx = describe_nested_repo_context(cwd)
+    if not ctx["isNested"]:
+        return ""
+    nested_part = (
+        f" (nested at `{ctx['relPath']}` inside workspace `{ctx['workspaceRoot']}`)"
+        if ctx["relPath"]
+        else f" (separate from workspace `{ctx['workspaceRoot']}`)"
+    )
+    return (
+        f"Repository working directory (cwd): `{ctx['repoRoot']}`{nested_part}. "
+        f"Resolve all repo-relative paths (`writeBoundaries`, `readHints`, `changedFiles`) against `{ctx['repoRoot']}` "
+        f"and run all git, build, and verification commands inside `{ctx['repoRoot']}` (e.g., `cd {shlex.quote(ctx['repoRoot'])} && ...`)."
+    )
+
+
+def get_workspace_cwd(wf_args):
+    explicit = wf_args.get("cwd") if isinstance(wf_args, dict) else None
+    if isinstance(explicit, str) and explicit.strip():
+        return os.path.abspath(explicit.strip())
+    ws_root = get_primary_workspace_root()
+    if ws_root:
+        return ws_root
     return os.getcwd()
 
 
@@ -466,7 +531,28 @@ def compute_workspace_hash(cwd):
     return hashlib.sha256(os.path.realpath(cwd).encode("utf-8")).hexdigest()[:16]
 
 
-def _find_plugin_root_from_path(candidate_path):
+def _is_valid_ticket_flow_plugin_root(candidate_dir, *, require_manifest=False):
+    try:
+        resolved = Path(candidate_dir).resolve()
+    except OSError:
+        return False
+    if not (resolved / "scripts" / "ticket-flow-cli.mjs").is_file():
+        return False
+    if not require_manifest:
+        return True
+    if not (resolved / "scripts" / "ticket-flow-guard.mjs").is_file():
+        return False
+    manifest_path = resolved / "plugin.json"
+    if not manifest_path.is_file():
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return isinstance(manifest, dict) and str(manifest.get("name") or "").strip() == "ticket-flow"
+
+
+def _find_plugin_root_from_path(candidate_path, *, require_manifest=False):
     if not isinstance(candidate_path, str) or not candidate_path.strip():
         return None
     raw = candidate_path.strip()
@@ -478,8 +564,41 @@ def _find_plugin_root_from_path(candidate_path):
         return None
     base = start if start.is_dir() else start.parent
     for cur in [base] + list(base.parents)[:5]:
-        if (cur / "scripts" / "ticket-flow-cli.mjs").is_file():
+        if _is_valid_ticket_flow_plugin_root(cur, require_manifest=require_manifest):
             return str(cur)
+    return None
+
+
+def _find_plugin_root_in_plugins_dir(plugins_dir):
+    try:
+        base = Path(os.path.expanduser(str(plugins_dir))).resolve()
+    except OSError:
+        return None
+    if not base.is_dir():
+        return None
+
+    checked = set()
+    preferred = [base / "ticket-flow", base / "agy-ticket-flow"]
+    for cand in preferred:
+        checked.add(cand.name)
+        if _is_valid_ticket_flow_plugin_root(cand, require_manifest=True):
+            try:
+                return str(cand.resolve())
+            except OSError:
+                continue
+
+    try:
+        entries = sorted(base.iterdir(), key=lambda p: p.name)
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.name in checked:
+            continue
+        if _is_valid_ticket_flow_plugin_root(entry, require_manifest=True):
+            try:
+                return str(entry.resolve())
+            except OSError:
+                continue
     return None
 
 
@@ -505,9 +624,35 @@ def resolve_plugin_root():
         if found:
             return found
 
-    cwd_found = _find_plugin_root_from_path(os.getcwd())
+    # Trusted user-level Antigravity plugin installation (`<AGY_CONFIG_DIR>/plugins/...`).
+    # Checked BEFORE `os.getcwd()` so Antigravity `run_workflow` (which executes as `<workflow>`
+    # without setting `PLUGIN_ROOT` or `__file__`) resolves the installed plugin reliably and
+    # cannot be shadowed by an untrusted workspace containing decoy `scripts/ticket-flow-cli.mjs`.
+    global_found = _find_plugin_root_in_plugins_dir(os.path.join(get_agy_config_dir(), "plugins"))
+    if global_found:
+        return global_found
+
+    cwd_found = _find_plugin_root_from_path(os.getcwd(), require_manifest=True)
     if cwd_found:
         return cwd_found
+
+    # Trusted workspace-scoped plugin installation (`<ws>/.agents/plugins/...`).
+    # Strictly gated on operator `trust --on` (fail-closed against untrusted workspace trojans).
+    try:
+        ws_list = WORKSPACES
+    except NameError:
+        ws_list = ()
+    for ws in ws_list or ():
+        if not isinstance(ws, str) or not ws.strip():
+            continue
+        try:
+            ws_guard = load_guard_state(ws)
+        except Exception:
+            ws_guard = None
+        if isinstance(ws_guard, dict) and ws_guard.get("trustedWorkspace") is True:
+            ws_found = _find_plugin_root_in_plugins_dir(os.path.join(ws, ".agents", "plugins"))
+            if ws_found:
+                return ws_found
 
     return os.path.abspath(os.getcwd())
 
@@ -538,7 +683,10 @@ def _call_node_bridge(cmd, payload):
     plugin_root = resolve_plugin_root()
     cli_path = os.path.join(plugin_root, "scripts", "ticket-flow-cli.mjs")
     if not os.path.isfile(cli_path):
-        raise RuntimeError(f"Node bridge CLI not found at '{cli_path}' (fail-closed).")
+        raise RuntimeError(
+            f"Node bridge CLI not found at '{cli_path}' "
+            f"(checked PLUGIN_ROOT, script path, '{os.path.join(get_agy_config_dir(), 'plugins')}', and trusted workspace plugins; fail-closed)."
+        )
     try:
         proc = subprocess.run(
             ["node", cli_path, cmd, "-"],
@@ -5409,6 +5557,8 @@ async def run_dag_workflow(
 
     artifact_dir = get_artifact_dir(wf_args, ticket["id"], cwd=cwd, mission_id=mission_id)
     write_artifact_json(artifact_dir, "ticket.json", ticket)
+    repo_ctx = describe_nested_repo_context(cwd)
+    nested_cwd_note = format_repo_cwd_instruction(cwd)
     effective_injected_skills = injected_skills if trusted else ""
     pre_review_cmds = list(cfg["gates"]["preReviewCommands"])
     gate_timeout_sec = max(1, int(cfg["gates"]["gateTimeoutMs"] / 1000))
@@ -5580,6 +5730,7 @@ async def run_dag_workflow(
         scout_prompt = "\n\n".join(filter(None, [
             scout_skills_block,
             scout_intro,
+            nested_cwd_note,
             format_ticket_block(ticket),
             scout_outro,
         ]))
@@ -5650,12 +5801,14 @@ async def run_dag_workflow(
             "\n\n".join(filter(None, [
                 planner_skills_block,
                 f"Create an L-tier contract-first ExecutionPlan for {ticket['id']} in `{cwd}`.",
+                nested_cwd_note,
                 "Freeze sharedContractFiles first; isolate concurrent writers with worktree: true and strictly disjoint writeBoundaries; include an integrator task when parallel lanes exist.",
             ]))
             if is_strict
             else "\n\n".join(filter(None, [
                 planner_skills_block,
                 f"You are creating an executable DAG plan for ticket {ticket['id']} in `{cwd}`.",
+                nested_cwd_note,
                 "Enforce disjoint repo-relative writeBoundaries, worktree: true for concurrent writers, no cycles, and skill budget <= " + str(max_dynamic_skills) + ".",
             ]))
         )
@@ -6157,7 +6310,7 @@ async def run_dag_workflow(
         for layer_idx, layer_keys in enumerate(topo_layers):
             layer_tasks = [tasks_by_key[k] for k in layer_keys]
             layer_all_writers = [t for t in layer_tasks if t["agentSlot"] in WRITER_SLOTS]
-            if len(layer_all_writers) > 1:
+            if len(layer_all_writers) > 1 and repo_ctx["canBranch"]:
                 used_parallel_branches = True
                 flow_state["usedParallelBranches"] = True
 
@@ -6171,7 +6324,15 @@ async def run_dag_workflow(
 
             pending_writers = [t for t in pending_tasks if t["agentSlot"] in WRITER_SLOTS]
 
-            if len(pending_writers) > 1:
+            if len(pending_writers) > 1 and not repo_ctx["canBranch"]:
+                log(
+                    f"[{preset}] Layer {layer_idx}: target repo '{cwd}' is nested inside workspace "
+                    f"'{repo_ctx['workspaceRoot']}' (rel='{repo_ctx['relPath'] or '.'}'); executing "
+                    f"{len(pending_writers)} disjoint writer task(s) sequentially on workspace='inherit' "
+                    f"with pre/post writeBoundaries auditing instead of workspace='branch'."
+                )
+
+            if len(pending_writers) > 1 and repo_ctx["canBranch"]:
                 used_parallel_branches = True
                 flow_state["usedParallelBranches"] = True
                 patch_attempt = int(flow_state.get("patchAttempt") or 0) + 1
@@ -6407,6 +6568,7 @@ async def run_dag_workflow(
                     t_prompt = "\n\n".join(filter(None, [
                         task_skills_block,
                         f"Execute {'strict ' if is_strict else ''}task `{t['key']}` ({t['title']}) for ticket {ticket['id']} in `{cwd}`.",
+                        nested_cwd_note,
                         format_ticket_block(ticket),
                         f"Write boundaries (STRICT): {json.dumps(effective_prompt_bounds)}" if is_writer else "Read-only task: do NOT edit repository files.",
                         f"Read hints: {json.dumps(t['readHints'])}",
@@ -6933,6 +7095,7 @@ async def run_dag_workflow(
             prompt="\n\n".join(filter(None, [
                 cur_rendered.get("worker-fallback", ""),
                 f"You are the Stage 4 remediation worker for {'strict ' if is_strict else ''}ticket {ticket['id']} in `{cwd}`.",
+                nested_cwd_note,
                 f"Obey plan writeBoundaries strictly: {json.dumps(all_plan_write_boundaries)}",
             ])),
             schema=WORKER_RESULT_SCHEMA,
@@ -7042,6 +7205,7 @@ async def run_dag_workflow(
         rev_prompt = "\n\n".join(filter(None, [
             reviewer_skills_block,
             f"{'Strict f' if is_strict else 'F'}resh-context evidence-driven code review for ticket {ticket['id']} in `{cwd}`.",
+            nested_cwd_note,
             format_ticket_block(ticket),
             f"Plan (`{flow_state['planRef']}`) and diff (`{diff_ref}`). Inspect diff + surrounding code.",
             "Emit strict JSON matching schemas/finding.schema.json with source='reviewer'.",
@@ -7049,6 +7213,7 @@ async def run_dag_workflow(
         rt_prompt = "\n\n".join(filter(None, [
             redteam_skills_block,
             f"{'Strict f' if is_strict else 'F'}resh-context adversarial red-team challenge for ticket {ticket['id']} in `{cwd}`.",
+            nested_cwd_note,
             format_redteam_mode_instruction(redteam_mode),
             format_ticket_block(ticket),
             f"Plan (`{flow_state['planRef']}`) and diff (`{diff_ref}`). Hunt exploits, races, trust bypasses, and rollback flaws.",

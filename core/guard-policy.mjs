@@ -265,6 +265,7 @@ export function createDefaultGuardState() {
     sessionGuards: {},
     activeFlowSessions: [],
     pendingHookSession: null,
+    pendingForceAskTarget: null,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -490,6 +491,36 @@ export function loadGuardState(statePath) {
     };
   }
 
+  let sanitizedPendingForceAskTarget = null;
+  if (parsed.pendingForceAskTarget !== undefined && parsed.pendingForceAskTarget !== null) {
+    const t = parsed.pendingForceAskTarget;
+    if (
+      !isPlainObject(t) ||
+      typeof t.targetCwd !== "string" ||
+      !t.targetCwd.trim() ||
+      typeof t.missionId !== "string" ||
+      !t.missionId.trim() ||
+      typeof t.planDigest !== "string" ||
+      !HEX_DIGEST_RE.test(t.planDigest.trim()) ||
+      typeof t.expiresAt !== "number" ||
+      !Number.isFinite(t.expiresAt) ||
+      (t.toolCallId !== undefined && typeof t.toolCallId !== "string")
+    ) {
+      throw new Error(
+        `Guard state file '${statePath}' has invalid 'pendingForceAskTarget' field (fail-closed).`,
+      );
+    }
+    sanitizedPendingForceAskTarget = {
+      targetCwd: t.targetCwd.trim(),
+      missionId: t.missionId.trim(),
+      planDigest: t.planDigest.trim().toLowerCase(),
+      expiresAt: t.expiresAt,
+      ...(typeof t.toolCallId === "string" && t.toolCallId.trim()
+        ? { toolCallId: t.toolCallId.trim() }
+        : {}),
+    };
+  }
+
   const base = createDefaultGuardState();
   return {
     ...base,
@@ -509,6 +540,7 @@ export function loadGuardState(statePath) {
     sessionGuards: pruneSessionGuards(sanitizedSessionGuards, MAX_SESSION_ENTRIES),
     activeFlowSessions: sanitizedActiveFlowSessions,
     pendingHookSession: sanitizedPendingHookSession,
+    pendingForceAskTarget: sanitizedPendingForceAskTarget,
     updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : base.updatedAt,
   };
 }
@@ -1856,6 +1888,10 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
     typeof currentWfArgs.approvedPlanDigest === "string"
       ? currentWfArgs.approvedPlanDigest.trim().toLowerCase()
       : "";
+  const currentRawWfCwd = typeof currentWfArgs.cwd === "string" ? currentWfArgs.cwd.trim() : "";
+  const currentResolvedTargetCwd = currentRawWfCwd
+    ? path.resolve(cwd, expandHomePath(currentRawWfCwd))
+    : cwd;
   const matchesPendingForceAsk =
     isForceAskGrant &&
     !isExpiredForceAsk &&
@@ -1872,21 +1908,91 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
   const shouldSweepForceAsk =
     (isExpiredForceAsk || isLingeringForceAsk) && !matchesPendingForceAsk;
 
+  const existingSubdirFa = isPlainObject(guardState?.pendingForceAskTarget)
+    ? guardState.pendingForceAskTarget
+    : null;
+  const isExpiredSubdirFa =
+    existingSubdirFa !== null &&
+    (typeof existingSubdirFa.expiresAt !== "number" ||
+      !Number.isFinite(existingSubdirFa.expiresAt) ||
+      nowMs > existingSubdirFa.expiresAt);
+  const matchesPendingSubdirFa =
+    existingSubdirFa !== null &&
+    !isExpiredSubdirFa &&
+    isWorkflowTool &&
+    currentWfArgs.planApproved === true &&
+    Boolean(toolCallId) &&
+    typeof existingSubdirFa.toolCallId === "string" &&
+    existingSubdirFa.toolCallId === toolCallId &&
+    currentReqMission === existingSubdirFa.missionId &&
+    currentReqDigest === existingSubdirFa.planDigest &&
+    safeRealpath(currentResolvedTargetCwd) === safeRealpath(existingSubdirFa.targetCwd);
+  const shouldSweepSubdirFa = existingSubdirFa !== null && !matchesPendingSubdirFa;
+
   const finalizeResult = (result) => {
-    if (!shouldSweepForceAsk || result.decision === "force_ask") {
-      return result;
+    let out = result;
+
+    if (shouldSweepForceAsk && out.decision !== "force_ask") {
+      const baseNext = out._nextState || guardState;
+      if (baseNext && baseNext.planApproval === existingPa) {
+        out = {
+          ...out,
+          _nextState: {
+            ...baseNext,
+            planApproval: null,
+          },
+        };
+      }
     }
-    const baseNext = result._nextState || guardState;
-    if (baseNext && baseNext.planApproval === existingPa) {
-      return {
-        ...result,
-        _nextState: {
-          ...baseNext,
-          planApproval: null,
-        },
-      };
+
+    if (shouldSweepSubdirFa) {
+      const baseNext = out._nextState || guardState;
+      if (baseNext && baseNext.pendingForceAskTarget === existingSubdirFa) {
+        out = {
+          ...out,
+          _nextState: {
+            ...baseNext,
+            pendingForceAskTarget: null,
+          },
+        };
+      }
+      const prevSubStatePath = resolveGuardStatePath(
+        existingSubdirFa.targetCwd,
+        options.stateRoot ? { stateRoot: options.stateRoot } : {},
+      );
+      const existingWrites = Array.isArray(out._extraStateWrites) ? [...out._extraStateWrites] : [];
+      const alreadyTargeted = existingWrites.some((w) => w?.statePath === prevSubStatePath);
+      if (!alreadyTargeted && fs.existsSync(prevSubStatePath)) {
+        try {
+          const prevSubState = loadGuardState(prevSubStatePath);
+          const subPa = prevSubState?.planApproval;
+          const isSubFa = isPlainObject(subPa) && subPa.approvalSource === "force_ask";
+          const isSubExpired =
+            isSubFa &&
+            (typeof subPa.expiresAt !== "number" ||
+              !Number.isFinite(subPa.expiresAt) ||
+              nowMs > subPa.expiresAt);
+          const isSubLingering = isSubFa && subPa.workflowConsumed === false;
+          if (isSubExpired || isSubLingering) {
+            existingWrites.push({
+              statePath: prevSubStatePath,
+              state: {
+                ...prevSubState,
+                planApproval: null,
+              },
+            });
+            out = {
+              ...out,
+              _extraStateWrites: existingWrites,
+            };
+          }
+        } catch {
+          // Best-effort sweep of prior subdir force_ask token; calls directly targeting that subdir still fail closed.
+        }
+      }
     }
-    return result;
+
+    return out;
   };
 
   const evaluateInner = () => {
@@ -2347,8 +2453,9 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
 
       let targetState = guardState;
       let targetEff = effective;
+      let targetStatePath = null;
       if (isCrossCwd) {
-        const targetStatePath = resolveGuardStatePath(
+        targetStatePath = resolveGuardStatePath(
           targetCwd,
           options.stateRoot ? { stateRoot: options.stateRoot } : {},
         );
@@ -2620,21 +2727,47 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
       }
 
       if (wfArgs.planApproved === true) {
-        if (isCrossCwd) {
+        const isSubdirCrossCwd = (() => {
+          if (!isCrossCwd) return false;
+          if (!isPathWithinDir(targetCwd, cwd)) return false;
+          try {
+            return fs.statSync(safeRealpath(targetCwd)).isDirectory();
+          } catch {
+            return false;
+          }
+        })();
+
+        if (isCrossCwd && !isSubdirCrossCwd) {
           return {
             decision: "deny",
             reason:
-              "ticket-flow HITL plan approval guard: 'planApproved=true' cannot be used with a mismatched Args.cwd (fail-closed).",
+              "ticket-flow HITL plan approval guard: 'planApproved=true' cannot be used with a mismatched Args.cwd outside the active workspace (fail-closed).",
           };
         }
+
+        const approvalCwd = isSubdirCrossCwd ? targetCwd : cwd;
+        const approvalState = isSubdirCrossCwd ? targetState : guardState;
         const hasNewTicket = wfArgs.ticket !== undefined && wfArgs.ticket !== null;
-        const tokenCheck = consumePlanApproval(guardState, {
+        const tokenCheck = consumePlanApproval(approvalState, {
           missionId: wfArgs.missionId,
           planDigest: wfArgs.approvedPlanDigest,
           hasNewTicket,
           resumeFromState: wfArgs.resumeFromState,
         });
         if (tokenCheck.ok) {
+          if (isSubdirCrossCwd) {
+            const nextTargetState = isValidSessionKey(sessionKey)
+              ? recordActiveFlowSession(tokenCheck.state, sessionKey)
+              : tokenCheck.state;
+            const nextParentState = isValidSessionKey(sessionKey)
+              ? recordActiveFlowSession(guardState, sessionKey)
+              : null;
+            return {
+              decision: "allow",
+              ...(nextParentState ? { _nextState: nextParentState } : {}),
+              _extraStateWrites: [{ statePath: targetStatePath, state: nextTargetState }],
+            };
+          }
           const nextState = isValidSessionKey(sessionKey)
             ? recordActiveFlowSession(tokenCheck.state, sessionKey)
             : tokenCheck.state;
@@ -2651,20 +2784,25 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
           typeof wfArgs.hitl === "string" && VALID_HITL_MODES.has(wfArgs.hitl)
             ? maxHitl(effectiveMinHitl, wfArgs.hitl)
             : effectiveMinHitl;
-        const approvalCfg = resolveLiveConfigFor(cwd, effectiveTrusted);
+        const cwdApprovalCfg = resolveLiveConfigFor(cwd, cwdEffectiveTrusted);
+        const targetApprovalCfg = isSubdirCrossCwd
+          ? resolveLiveConfigFor(targetCwd, effectiveTrusted)
+          : cwdApprovalCfg;
         const canUseForceAsk =
           effectiveRequestedHitl === "semi-auto" &&
           !inlineScript &&
           !isAuthenticStrictScript &&
           isAuthenticNonStrictScript &&
-          approvalCfg?.hitlApprovalMode === "force_ask" &&
-          approvalCfg?.hitl !== "strict" &&
+          cwdApprovalCfg?.hitlApprovalMode === "force_ask" &&
+          cwdApprovalCfg?.hitl !== "strict" &&
+          targetApprovalCfg?.hitlApprovalMode === "force_ask" &&
+          targetApprovalCfg?.hitl !== "strict" &&
           !hasNewTicket &&
           wfArgs.resumeFromState !== false;
 
         if (canUseForceAsk) {
           // Never overwrite an active, unconsumed/in-flight offline CLI approval token
-          const existingGrant = guardState.planApproval;
+          const existingGrant = approvalState.planApproval;
           const hasActiveCliToken =
             isPlainObject(existingGrant) &&
             (existingGrant.consumed !== true || existingGrant.workflowConsumed === false) &&
@@ -2689,7 +2827,7 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
           if (isValidMissionId(reqMissionId) && HEX_DIGEST_RE.test(reqDigest)) {
             let missionState = null;
             try {
-              const missionPath = resolveMissionStatePath(cwd, reqMissionId, {
+              const missionPath = resolveMissionStatePath(approvalCwd, reqMissionId, {
                 stateRoot: options.stateRoot,
               });
               missionState = loadLocalMissionState(missionPath);
@@ -2740,17 +2878,47 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
               pendingDigest === reqDigest &&
               recomputedDigest === pendingDigest
             ) {
+              const expiresAt = Date.now() + FORCE_ASK_APPROVAL_TTL_MS;
+              const mintedPlanApproval = {
+                missionId: reqMissionId,
+                planDigest: reqDigest,
+                expiresAt,
+                consumed: true,
+                workflowConsumed: false,
+                approvalSource: "force_ask",
+                ...(toolCallId ? { toolCallId } : {}),
+              };
+              if (isSubdirCrossCwd) {
+                const forceAskTargetState = {
+                  ...targetState,
+                  planApproval: mintedPlanApproval,
+                };
+                const nextTargetState = isValidSessionKey(sessionKey)
+                  ? recordActiveFlowSession(forceAskTargetState, sessionKey)
+                  : forceAskTargetState;
+                const parentWithPending = {
+                  ...guardState,
+                  pendingForceAskTarget: {
+                    targetCwd: safeRealpath(targetCwd),
+                    missionId: reqMissionId,
+                    planDigest: reqDigest,
+                    expiresAt,
+                    ...(toolCallId ? { toolCallId } : {}),
+                  },
+                };
+                const nextParentState = isValidSessionKey(sessionKey)
+                  ? recordActiveFlowSession(parentWithPending, sessionKey)
+                  : parentWithPending;
+                return {
+                  decision: "force_ask",
+                  reason: `Ticket-flow semi-auto plan approval required for mission '${reqMissionId}' (digest ${reqDigest.slice(0, 12)}). Confirm to execute Stage 2.`,
+                  _nextState: nextParentState,
+                  _extraStateWrites: [{ statePath: targetStatePath, state: nextTargetState }],
+                };
+              }
               const forceAskState = {
                 ...guardState,
-                planApproval: {
-                  missionId: reqMissionId,
-                  planDigest: reqDigest,
-                  expiresAt: Date.now() + FORCE_ASK_APPROVAL_TTL_MS,
-                  consumed: true,
-                  workflowConsumed: false,
-                  approvalSource: "force_ask",
-                  ...(toolCallId ? { toolCallId } : {}),
-                },
+                planApproval: mintedPlanApproval,
               };
               const nextState = isValidSessionKey(sessionKey)
                 ? recordActiveFlowSession(forceAskState, sessionKey)
@@ -2770,10 +2938,42 @@ export function evaluatePreToolUse(payload, guardState, options = {}) {
         };
       }
 
-      if (isValidSessionKey(sessionKey) && !hasActiveFlowSession(guardState, sessionKey)) {
+      const targetPa = isCrossCwd ? targetState?.planApproval : null;
+      const shouldSweepTargetDirectFa =
+        isCrossCwd &&
+        isPlainObject(targetPa) &&
+        targetPa.approvalSource === "force_ask" &&
+        (targetPa.workflowConsumed === false ||
+          typeof targetPa.expiresAt !== "number" ||
+          !Number.isFinite(targetPa.expiresAt) ||
+          nowMs > targetPa.expiresAt);
+
+      const needRecordParentSession =
+        isValidSessionKey(sessionKey) && !hasActiveFlowSession(guardState, sessionKey);
+      const needRecordTargetSession =
+        isCrossCwd &&
+        isValidSessionKey(sessionKey) &&
+        !hasActiveFlowSession(targetState, sessionKey);
+
+      if (needRecordParentSession || needRecordTargetSession || shouldSweepTargetDirectFa) {
+        const nextParentState = needRecordParentSession
+          ? recordActiveFlowSession(guardState, sessionKey)
+          : null;
+        let nextTargetState = null;
+        if (isCrossCwd && (needRecordTargetSession || shouldSweepTargetDirectFa)) {
+          nextTargetState = shouldSweepTargetDirectFa
+            ? { ...targetState, planApproval: null }
+            : targetState;
+          if (needRecordTargetSession) {
+            nextTargetState = recordActiveFlowSession(nextTargetState, sessionKey);
+          }
+        }
         return {
           decision: "allow",
-          _nextState: recordActiveFlowSession(guardState, sessionKey),
+          ...(nextParentState ? { _nextState: nextParentState } : {}),
+          ...(nextTargetState && targetStatePath
+            ? { _extraStateWrites: [{ statePath: targetStatePath, state: nextTargetState }] }
+            : {}),
         };
       }
     }
